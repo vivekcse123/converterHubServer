@@ -10,9 +10,13 @@ const {
   errorHandler,
   notFoundHandler,
 } = require("./middleware/error.middleware");
-const { globalRateLimiter } = require("./middleware/rateLimit.middleware");
+const { globalRateLimiter,
+  downloadRateLimiter,
+} = require("./middleware/rateLimit.middleware");
+const { outputAccess } = require("./middleware/outputAccess.middleware");
 
 const authRoutes = require("./routes/auth.routes");
+const guestRoutes = require("./routes/guest.routes");
 const converterRoutes = require("./routes/converter.routes");
 const historyRoutes = require("./routes/history.routes");
 const adminRoutes = require("./routes/admin.routes");
@@ -87,6 +91,9 @@ app.use(
     origin: corsOrigins,
     methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"],
     allowedHeaders: ["Content-Type", "Authorization"],
+    // Without this the browser hides the header from fetch(), so the resume
+    // builder could not read the exported PDF's confirmed page count.
+    exposedHeaders: ["X-Resume-Page-Count"],
     credentials: true,
   }),
 );
@@ -161,13 +168,38 @@ app.use(express.urlencoded({ extended: true, limit: "1mb" }));
 // bearer tokens never land in combined.log — applies to every route using
 // the "combined" format, not just /outputs, in case any future route adds a
 // similar query-string-credential pattern.
-morgan.token("url", (req) => {
-  if (!req.originalUrl.includes("token=")) return req.originalUrl;
-  const [pathPart, query] = req.originalUrl.split("?");
-  const params = new URLSearchParams(query);
-  if (params.has("token")) params.set("token", "REDACTED");
-  return `${pathPart}?${params.toString()}`;
-});
+// Query-string credentials must never reach a log file. Two params carry one:
+// `token` (a user JWT, for contexts that can't set an Authorization header)
+// and `dl` (a per-file download token). Both are redacted here rather than at
+// the call site, so this holds for every route using the "combined" format and
+// at any LOG_LEVEL — morgan's http output is below the default `info`
+// threshold today, but raising LOG_LEVEL to debug a production issue must not
+// silently start writing credentials to disk.
+const CREDENTIAL_PARAMS = ["token", "dl"];
+
+const redactCredentials = (urlish) => {
+  if (typeof urlish !== "string" || !urlish) return urlish;
+  const qIndex = urlish.indexOf("?");
+  if (qIndex === -1) return urlish;
+  const pathPart = urlish.slice(0, qIndex);
+  const params = new URLSearchParams(urlish.slice(qIndex + 1));
+  let touched = false;
+  for (const name of CREDENTIAL_PARAMS) {
+    if (params.has(name)) {
+      params.set(name, "REDACTED");
+      touched = true;
+    }
+  }
+  if (!touched) return urlish;
+  const qs = params.toString();
+  return qs ? `${pathPart}?${qs}` : pathPart;
+};
+
+morgan.token("url", (req) => redactCredentials(req.originalUrl));
+// A shared or mistyped link can put a tokenized URL in the Referer header too.
+morgan.token("referrer", (req) =>
+  redactCredentials(req.headers.referer || req.headers.referrer || "-"),
+);
 app.use(
   morgan("combined", {
     stream: { write: (msg) => logger.http(msg.trim()) },
@@ -179,20 +211,14 @@ app.use(
 app.use("/api/", globalRateLimiter);
 
 // ── Static Files (output downloads) ──────────────────────────────────────────
-// Files are UUID-named so guessing is hard, but require a valid JWT to
-// prevent unauthenticated access to other users' conversion outputs.
-const jwt = require("jsonwebtoken");
-app.use("/outputs", (req, res, next) => {
-  try {
-    const token = req.headers.authorization?.split(" ")[1]
-      || req.query.token;
-    if (!token) return res.status(401).json({ success: false, message: "Authentication required to download files." });
-    jwt.verify(token, process.env.JWT_SECRET);
-    next();
-  } catch {
-    return res.status(401).json({ success: false, message: "Invalid or expired token." });
-  }
-});
+// /outputs is not public: files are UUID-named, and a caller must present
+// either a per-file download token (minted at conversion time — this is what
+// lets a *guest* collect their own finished conversion without an account)
+// or a valid user JWT. Guests must never be forced to sign in just to
+// download a completed free conversion, so the token path is the primary one.
+// Path-traversal rejection, output-scoped authorization and generic refusals
+// live in the middleware so this stays a single wiring line.
+app.use("/outputs", downloadRateLimiter, outputAccess);
 app.use(
   "/outputs",
   express.static(path.join(__dirname, "..", "outputs"), {
@@ -265,6 +291,7 @@ app.get("/health", async (req, res) => {
 app.get("/ping", (_req, res) => res.json({ pong: true, ts: Date.now() }));
 
 // ── API Routes ────────────────────────────────────────────────────────────────
+app.use("/api/guest",         guestRoutes);
 app.use("/api/auth", authRoutes);
 app.use("/api/convert", converterRoutes);
 app.use("/api/history", historyRoutes);

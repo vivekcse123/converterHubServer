@@ -28,6 +28,13 @@ const protect = async (req, res, next) => {
     const token = authHeader.split(" ")[1];
     const decoded = jwt.verify(token, process.env.JWT_SECRET);
 
+    // Guest-session and download tokens are signed with a separate secret and
+    // would not verify here, but reject them explicitly as well so a future
+    // change to key material can never silently promote one to a user session.
+    if (decoded.typ || !decoded.id) {
+      return error(res, "Invalid token", 401);
+    }
+
     const user = await _fetchUser(decoded.id);
     if (!user || !user.isActive) {
       return error(res, "User not found or deactivated", 401);
@@ -55,7 +62,11 @@ const optionalAuth = async (req, _res, next) => {
     if (authHeader && authHeader.startsWith("Bearer ")) {
       const token = authHeader.split(" ")[1];
       const decoded = jwt.verify(token, process.env.JWT_SECRET);
-      req.user = await _fetchUser(decoded.id);
+      // Same guard as `protect`: never let a non-user token populate req.user,
+      // which is what `requiresPro` and the admin checks read.
+      if (!decoded.typ && decoded.id) {
+        req.user = await _fetchUser(decoded.id);
+      }
     }
   } catch {
     // Silently ignore invalid tokens for optional auth

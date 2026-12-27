@@ -263,7 +263,7 @@ const sendExpiryReminderEmail = async (user, daysLeft) => {
             <li>No watermark on PDF downloads</li>
           </ul>
           <div style="text-align:center;margin:24px 0;">
-            <a href="${process.env.APP_URL || "https://www.apnaconverter.com"}/resume-builder/pricing"
+            <a href="${process.env.APP_URL || "https://www.apnaconverter.com"}/pricing"
                style="display:inline-block;background:linear-gradient(135deg,#7c3aed,#4f46e5);color:#fff;text-decoration:none;padding:14px 32px;border-radius:10px;font-weight:700;font-size:15px;">
               Renew My Pro Plan →
             </a>

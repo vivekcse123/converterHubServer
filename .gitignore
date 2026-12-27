@@ -16,3 +16,6 @@ server-*.txt
 stdout.txt
 stderr.txt
 
+
+# Screenshot output from scripts/ui-shots.js (local verification artefacts)
+.ui-shots/

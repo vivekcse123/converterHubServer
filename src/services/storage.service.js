@@ -1,6 +1,7 @@
 "use strict";
 const fse = require("fs-extra");
 const path = require("path");
+const { withDownloadToken } = require("../utils/downloadToken");
 const {
   S3Client,
   PutObjectCommand,
@@ -32,7 +33,10 @@ const PRESIGNED_EXPIRES =
 
 // ── Local storage helpers ────────────────────────────────────────────────────
 const localUrl = (req, fileName) =>
-  `${req?.protocol || "http"}://${req?.get?.("host") || "localhost:3000"}/outputs/${fileName}`;
+  withDownloadToken(
+    `${req?.protocol || "http"}://${req?.get?.("host") || "localhost:3000"}/outputs/${fileName}`,
+    fileName,
+  );
 
 // ── S3 helpers ───────────────────────────────────────────────────────────────
 const uploadToS3 = async (filePath, s3Key) => {

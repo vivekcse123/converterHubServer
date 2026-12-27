@@ -34,13 +34,12 @@ const TEMPLATE_STYLES = {
   "minimal":            { headerBg: "#ffffff", headerText: "#111827", accentColor: "#374151", border: true  },
 };
 
-const PREMIUM_TEMPLATE_IDS = [
-  "ats-professional", "modern-professional", "tech",
-  "executive-elite", "creative-portfolio-pro",
-  "startup-founder",
-  "photo-government", "photo-executive",
-  "sales-achiever",
-];
+// Single backend source of truth, generated from the frontend's list. This was
+// previously a local copy that had fallen 13 ids behind: the watermark branch
+// below never fired for those, so a free user could export 13 templates the
+// gallery sells at Rs.29 with no stamp and no payment. Guarded by
+// scripts/check-premium-parity.js.
+const { PREMIUM_TEMPLATE_IDS } = require("../config/premiumTemplates");
 
 function formatDate(str) {
   if (!str) return "";

@@ -3,21 +3,27 @@ const crypto  = require("crypto");
 const User    = require("../models/User");
 const Payment = require("../models/Payment");
 const logger  = require("../utils/logger");
+const { getWebhookSecret, getMode } = require("../config/razorpay");
 
+// Current list prices in paise, mirroring PLANS in subscription.controller.js.
+// Used ONLY as a last-resort fallback when a webhook payload carries no amount
+// — see the note at the renewal Payment.create below for why the payload wins.
 const PLANS = {
-  monthly:  9900,
-  yearly:  69900,
+  monthly:  4900,
+  yearly:  59900,
 };
 
 // POST /api/webhooks/razorpay  (raw body required — configured in app.js)
 const razorpayWebhook = async (req, res) => {
   try {
     // Verify webhook signature — always required; reject if secret not configured
-    const secret    = process.env.RAZORPAY_WEBHOOK_SECRET;
+    // Resolved for the declared mode, so a test-mode webhook is verified with
+    // the test secret rather than the live one.
+    const secret    = getWebhookSecret();
     const signature = req.headers["x-razorpay-signature"];
 
     if (!secret) {
-      logger.error("RAZORPAY_WEBHOOK_SECRET is not set — rejecting all webhook calls");
+      logger.error(`Razorpay webhook secret is not set for mode=${getMode()} — rejecting all webhook calls`);
       return res.status(500).json({ ok: false });
     }
 
@@ -97,7 +103,14 @@ const razorpayWebhook = async (req, res) => {
         if (!exists) {
           await Payment.create({
             userId,
-            amount:                 PLANS[plan] ?? payment.amount,
+            // Record what Razorpay ACTUALLY charged, not today's list price.
+            // This used to read `PLANS[plan] ?? payment.amount`, which stamped
+            // the current list price onto every renewal row. After a reprice
+            // that is wrong twice over: a subscriber grandfathered on the old
+            // ₹99 monthly plan renews at ₹99, but the row would have claimed
+            // ₹49 — understating real revenue and misreporting that customer's
+            // agreed billing terms. The payload amount is authoritative.
+            amount:                 payment.amount ?? PLANS[plan],
             plan,
             status:                 "captured",
             razorpayPaymentId:      payment.id,

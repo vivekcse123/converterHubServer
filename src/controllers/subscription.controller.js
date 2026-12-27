@@ -2,14 +2,29 @@
 const crypto  = require("crypto");
 const User    = require("../models/User");
 const Payment = require("../models/Payment");
-const { getRazorpay } = require("../config/razorpay");
+const {
+  getRazorpay, getPlanIds, getPublicKeyId, getCredentials,
+} = require("../config/razorpay");
 const { success, error } = require("../utils/response");
 const logger = require("../utils/logger");
+const { resolveIsPro, isSubscriptionExpired } = require("../utils/entitlement");
 
+// Authoritative server-side prices, in paise. The frontend mirrors these in
+// resume-builder/data/plan-features.ts and webhook.controller.js mirrors the
+// two subscription rows; all three must move together.
+//
+// `lifetime` is WITHDRAWN FROM SALE (2026-12-27) but deliberately kept here:
+//   * verifyLifetimePayment still compares an order's amount against it, so a
+//     customer who was mid-checkout when the plan was withdrawn is still
+//     honoured rather than charged for nothing;
+//   * Payment rows and the admin UI read historical lifetime amounts.
+// Removing the key would throw on `PLANS.lifetime.paise`. Withdrawing a plan
+// from SALE and removing it from ENTITLEMENT are different changes — see
+// utils/entitlement.js, which must keep treating lifetime as never-expiring.
 const PLANS = {
-  monthly:  { paise: 9900,   label: "Pro Monthly"  },
-  yearly:   { paise: 69900,  label: "Pro Yearly"   },
-  lifetime: { paise: 149900, label: "Pro Lifetime" },
+  monthly:  { paise: 4900,   label: "Pro Monthly"  },
+  yearly:   { paise: 59900,  label: "Pro Yearly"   },
+  lifetime: { paise: 149900, label: "Pro Lifetime", retired: true },
 };
 
 // POST /api/subscriptions/create  { plan: 'monthly' | 'yearly' }
@@ -30,7 +45,7 @@ const createSubscription = async (req, res, next) => {
       return error(res, "You already have a Lifetime plan. No upgrade needed.", 400);
     }
     if (isYearlyActive) {
-      return error(res, "You already have an active Yearly plan. Upgrade to Lifetime at the pricing page.", 400);
+      return error(res, "You already have an active Yearly plan — it is the highest plan available.", 400);
     }
     if (isMonthlyActive && plan === "monthly") {
       return error(res, "You already have an active Monthly plan.", 400);
@@ -38,9 +53,13 @@ const createSubscription = async (req, res, next) => {
 
     const isUpgrade = isMonthlyActive && plan === "yearly";
 
-    const planId = plan === "monthly"
-      ? process.env.RAZORPAY_PLAN_MONTHLY
-      : process.env.RAZORPAY_PLAN_YEARLY;
+    // Plan ids come from config/razorpay.js, which resolves them for the
+    // DECLARED mode (RAZORPAY_MODE). Reading process.env.RAZORPAY_PLAN_* here
+    // directly would always return the live ids, so a test-mode run would hand
+    // a test client a live plan id — mixing exactly what that module exists to
+    // keep apart.
+    const planIds = getPlanIds();
+    const planId  = plan === "monthly" ? planIds.monthly : planIds.yearly;
 
     if (!planId) {
       return error(res, "Subscription plans not configured. Please run setup-razorpay-plans script.", 500);
@@ -76,7 +95,7 @@ const createSubscription = async (req, res, next) => {
 
     success(res, {
       subscriptionId: subscription.id,
-      keyId: process.env.RAZORPAY_KEY_ID,
+      keyId: getPublicKeyId(),
       plan,
       amount: PLANS[plan].paise,
     });
@@ -96,7 +115,7 @@ const verifySubscription = async (req, res, next) => {
 
     // Verify HMAC signature
     const expected = crypto
-      .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
+      .createHmac("sha256", getCredentials().keySecret)
       .update(`${razorpay_payment_id}|${razorpay_subscription_id}`)
       .digest("hex");
 
@@ -109,15 +128,38 @@ const verifySubscription = async (req, res, next) => {
     const rzp = getRazorpay();
     const rzpSub = await rzp.subscriptions.fetch(razorpay_subscription_id);
 
+    // The subscription must belong to the caller. Without this, a valid
+    // signature for someone else's subscription id could be replayed to
+    // activate Pro on the attacker's own account.
+    const ownerId = rzpSub.notes?.userId;
+    if (ownerId && ownerId !== req.user._id.toString()) {
+      logger.warn(`Subscription ${razorpay_subscription_id} owner mismatch: notes=${ownerId} caller=${req.user._id}`);
+      return error(res, "This subscription does not belong to your account.", 403);
+    }
+
+    // Trust the plan recorded on the Razorpay subscription (set server-side in
+    // createSubscription), NOT the client's `plan` field. The HMAC only covers
+    // `payment_id|subscription_id`, so `plan` was unsigned and attacker-chosen:
+    // a genuine ₹49 monthly subscriber could replay their own valid signature
+    // with plan:"lifetime" and receive permanent Pro — which the expiry rules
+    // deliberately never revoke — while being billed ₹49.
+    const effectivePlan = rzpSub.notes?.plan ?? plan;
+    if (!["monthly", "yearly"].includes(effectivePlan)) {
+      logger.warn(`Subscription verify rejected: plan="${effectivePlan}" sub=${razorpay_subscription_id}`);
+      return error(res, "Invalid plan for this subscription.", 400);
+    }
+
     const now   = new Date();
     const start = new Date(rzpSub.current_start * 1000 || now);
-    const end   = plan === "monthly"
+    // setMonth/setFullYear mutate `now`; `start` is already materialised above
+    // so this is safe, but keep the fallback computation last for that reason.
+    const end   = effectivePlan === "monthly"
       ? new Date(now.setMonth(now.getMonth() + 1))
       : new Date(now.setFullYear(now.getFullYear() + 1));
 
     // Update user subscription
     await User.findByIdAndUpdate(req.user._id, {
-      "subscription.plan":                   plan,
+      "subscription.plan":                   effectivePlan,
       "subscription.status":                 "active",
       "subscription.razorpaySubscriptionId": razorpay_subscription_id,
       "subscription.currentPeriodStart":     start,
@@ -125,16 +167,22 @@ const verifySubscription = async (req, res, next) => {
       "subscription.cancelAtPeriodEnd":      false,
     });
 
-    // Record payment
-    await Payment.create({
-      userId:                 req.user._id,
-      amount:                 PLANS[plan].paise,
-      plan,
-      status:                 "captured",
-      razorpayPaymentId:      razorpay_payment_id,
-      razorpaySubscriptionId: razorpay_subscription_id,
-      billingCycle:           rzpSub.paid_count || 1,
-    });
+    // Record payment, once. The client can call verify more than once (retry,
+    // double submit, a refreshed tab) and razorpayPaymentId carries no unique
+    // index, so an unguarded create produced duplicate revenue rows. The
+    // subscription.charged webhook already guarded this way; verify did not.
+    const already = await Payment.findOne({ razorpayPaymentId: razorpay_payment_id });
+    if (!already) {
+      await Payment.create({
+        userId:                 req.user._id,
+        amount:                 PLANS[effectivePlan].paise,
+        plan:                   effectivePlan,
+        status:                 "captured",
+        razorpayPaymentId:      razorpay_payment_id,
+        razorpaySubscriptionId: razorpay_subscription_id,
+        billingCycle:           rzpSub.paid_count || 1,
+      });
+    }
 
     logger.info(`Subscription verified: ${razorpay_subscription_id} user=${req.user._id}`);
     success(res, { plan, status: "active" }, "Subscription activated! Welcome to Pro 🎉");
@@ -167,10 +215,15 @@ const cancelSubscription = async (req, res, next) => {
 // GET /api/subscriptions/status
 const getStatus = (req, res) => {
   const sub = req.user.subscription ?? {};
-  const isLifetimeActive = sub.status === "active" && sub.plan === "lifetime";
-  const isYearlyActive   = sub.status === "active" && sub.plan === "yearly";
-  const isMonthlyActive  = sub.status === "active" && sub.plan === "monthly";
-  const isPro = isLifetimeActive || isYearlyActive || isMonthlyActive;
+
+  // Entitlement comes from the shared, time-aware helper. The three local
+  // checks this replaced tested `status === "active"` only, so an elapsed
+  // subscription still reported isPro: true while daysRemaining showed 0 —
+  // the client then hid the repurchase CTA from a user who had in fact lapsed.
+  const isPro            = resolveIsPro(req.user);
+  const expired          = isSubscriptionExpired(sub);
+  const isLifetimeActive = isPro && sub.plan === "lifetime";
+  const isYearlyActive   = isPro && sub.plan === "yearly";
 
   let daysRemaining = 0;
   if (isLifetimeActive) {
@@ -183,7 +236,9 @@ const getStatus = (req, res) => {
     isPro,
     isPremium:          isPro,
     plan:               sub.plan ?? "free",
-    status:             sub.status ?? "free",
+    // Report the effective state, not the stale stored one, so the UI cannot
+    // show "active" for a subscription the server no longer honours.
+    status:             expired ? "expired" : (sub.status ?? "free"),
     startedAt:          sub.currentPeriodStart ?? null,
     currentPeriodEnd:   sub.currentPeriodEnd ?? null,
     cancelAtPeriodEnd:  sub.cancelAtPeriodEnd ?? false,
@@ -192,7 +247,13 @@ const getStatus = (req, res) => {
     totalDownloads:     sub.totalDownloads ?? 0,
     canPurchaseMonthly:  !isPro,
     canPurchaseYearly:   !isYearlyActive && !isLifetimeActive,
-    canPurchaseLifetime: !isLifetimeActive,
+    // Withdrawn from sale 2026-12-27. Reported as a hard false for every
+    // caller, including existing holders, so no client can render a Lifetime
+    // purchase CTA. Entitlement is unaffected: isLifetimeActive above still
+    // grants Pro and still reports daysRemaining: -1.
+    canPurchaseLifetime: false,
+    // Surfaced so the client can distinguish "never subscribed" from "lapsed".
+    isExpired:           expired,
   });
 };
 
@@ -226,29 +287,29 @@ const syncResumeCount = async (req, res) => {
 };
 
 // POST /api/subscriptions/create-lifetime-order
-const createLifetimeOrder = async (req, res, next) => {
-  try {
-    const sub = req.user.subscription ?? {};
-    if (sub.status === "active" && sub.plan === "lifetime") {
-      return error(res, "You already have a Lifetime plan.", 400);
-    }
-
-    const rzp = getRazorpay();
-    const order = await rzp.orders.create({
-      amount:   PLANS.lifetime.paise,
-      currency: "INR",
-      receipt:  `ltm_${Date.now()}`,   // max 40 chars — keep short
-      notes:    { userId: req.user._id.toString(), plan: "lifetime" },
-    });
-
-    logger.info(`Lifetime order created: ${order.id} for user ${req.user._id}`);
-    success(res, { orderId: order.id, amount: order.amount, currency: order.currency, keyId: process.env.RAZORPAY_KEY_ID });
-  } catch (err) {
-    next(err);
-  }
+//
+// WITHDRAWN 2026-12-27. The Lifetime plan is no longer sold, so this endpoint
+// mints no new orders. It is kept (rather than deleted with its route) so a
+// stale client bundle still holding a "Buy Lifetime" button gets a clear 410
+// instead of a 404 that would read as an outage. verifyLifetimePayment is
+// deliberately still live — see the note there.
+const createLifetimeOrder = async (req, res) => {
+  logger.info(`Lifetime order refused (plan withdrawn) for user ${req.user._id}`);
+  return error(
+    res,
+    "The Lifetime plan is no longer available. Choose the Monthly or Yearly plan instead.",
+    410,
+  );
 };
 
 // POST /api/subscriptions/verify-lifetime
+//
+// Still live after the plan's withdrawal, on purpose. createLifetimeOrder no
+// longer issues orders, but anyone who opened checkout just before the change
+// shipped may still complete a payment against an order Razorpay already
+// holds. Refusing here would take their money and grant nothing. The order
+// is re-fetched and its notes + amount checked below, so this cannot be used
+// to manufacture a lifetime plan without a genuine lifetime order.
 const verifyLifetimePayment = async (req, res, next) => {
   try {
     const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body;
@@ -258,13 +319,35 @@ const verifyLifetimePayment = async (req, res, next) => {
     }
 
     const expected = crypto
-      .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
+      .createHmac("sha256", getCredentials().keySecret)
       .update(`${razorpay_order_id}|${razorpay_payment_id}`)
       .digest("hex");
 
     if (expected !== razorpay_signature) {
       logger.warn(`Lifetime payment signature mismatch for order ${razorpay_order_id}`);
       return error(res, "Payment verification failed — invalid signature.", 400);
+    }
+
+    // The signature covers only `order_id|payment_id` and says nothing about
+    // WHAT was bought. /api/payments/verify (the ₹29 template purchase) signs
+    // the identical string with the identical secret, so without the checks
+    // below a genuine ₹29 template payment could be replayed against this
+    // endpoint to obtain a ₹1,499 lifetime plan — one that, by design, never
+    // expires. Re-fetch the order and confirm it is the one we issued.
+    const rzpForOrder = getRazorpay();
+    const order = await rzpForOrder.orders.fetch(razorpay_order_id);
+
+    if (order.notes?.plan !== "lifetime") {
+      logger.warn(`Lifetime verify rejected: order ${razorpay_order_id} is not a lifetime order (plan=${order.notes?.plan})`);
+      return error(res, "This payment is not for a Lifetime plan.", 400);
+    }
+    if (order.notes?.userId && order.notes.userId !== req.user._id.toString()) {
+      logger.warn(`Lifetime verify rejected: order ${razorpay_order_id} belongs to ${order.notes.userId}, caller ${req.user._id}`);
+      return error(res, "This payment does not belong to your account.", 403);
+    }
+    if (Number(order.amount) !== PLANS.lifetime.paise) {
+      logger.warn(`Lifetime verify rejected: order ${razorpay_order_id} amount ${order.amount} != ${PLANS.lifetime.paise}`);
+      return error(res, "Payment amount does not match the Lifetime plan price.", 400);
     }
 
     // Cancel any active Razorpay subscription (upgrading from monthly/yearly)
@@ -287,6 +370,11 @@ const verifyLifetimePayment = async (req, res, next) => {
       "subscription.razorpaySubscriptionId": null,
     });
 
+    const dupe = await Payment.findOne({ razorpayPaymentId: razorpay_payment_id });
+    if (dupe) {
+      return success(res, {}, "Lifetime access already active.");
+    }
+
     await Payment.create({
       userId:            req.user._id,
       amount:            PLANS.lifetime.paise,
@@ -305,6 +393,7 @@ const verifyLifetimePayment = async (req, res, next) => {
 };
 
 module.exports = {
+  PLANS,
   createSubscription,
   verifySubscription,
   cancelSubscription,

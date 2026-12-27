@@ -12,6 +12,9 @@ const atsReportSchema = new mongoose.Schema(
     fileName: String,
     resumeText: { type: String, required: true },
 
+    /** Set for anonymous scans only — TTL-swept, see the index below. */
+    expiresAt: { type: Date },
+
     overallScore: { type: Number, required: true },
     sectionScores: {
       atsCompatibility: Number, formatting: Number, grammar: Number, spelling: Number,
@@ -67,5 +70,14 @@ const atsReportSchema = new mongoose.Schema(
 );
 
 atsReportSchema.index({ userId: 1, createdAt: -1 });
+
+// A report holds the resume's full text — name, contact details and work
+// history. Signed-in users own theirs and can manage them from the dashboard,
+// but an anonymous scan has no owner and no way for its subject to delete it,
+// so it must not be kept indefinitely. `expiresAt` is set only for anonymous
+// reports (see the controller); Mongo's TTL monitor drops them once it passes,
+// and documents without the field — i.e. every user-owned report — are
+// untouched.
+atsReportSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 
 module.exports = mongoose.model("AtsReport", atsReportSchema);

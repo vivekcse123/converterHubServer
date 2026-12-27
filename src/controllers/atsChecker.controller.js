@@ -4,25 +4,32 @@ const { deleteFile } = require("../utils/fileCleanup");
 const aiService = require("../services/ai.service");
 const AtsReport = require("../models/AtsReport");
 const User = require("../models/User");
+const { ensureDailyWindow } = require("../utils/usageWindow");
 const { success, error } = require("../utils/response");
 const { SUBSCRIPTION_PLANS } = require("../config/constants");
 const logger = require("../utils/logger");
+const { getPlanTier } = require("../utils/entitlement");
 
 const DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+
+/** How long an anonymous ATS report (and the resume text inside it) is kept.
+ *  Long enough that a guest can reopen their result from the link, short
+ *  enough that we are not holding unclaimed personal data indefinitely. */
+const ANON_REPORT_TTL_MS =
+  (parseInt(process.env.ANON_ATS_REPORT_TTL_DAYS, 10) || 30) * 24 * 60 * 60 * 1000;
 
 /** Separate from the general AI daily quota — the ATS Checker is a headline
  *  feature with its own budget. Anonymous users skip this (bounded instead by
  *  the router's shared per-IP aiRateLimiter), matching every other
  *  anonymous-usable AI endpoint's convention in ai.controller.js. */
-const checkAtsScanLimit = (user) => {
+const checkAtsScanLimit = async (user) => {
   if (!user) return true;
-  const rawPlan = user.subscription?.plan || "free";
-  const planTier = ["monthly", "yearly", "lifetime"].includes(rawPlan)
-    ? "pro"
-    : (SUBSCRIPTION_PLANS[rawPlan] ? rawPlan : "free");
-  const limits = SUBSCRIPTION_PLANS[planTier];
+  // See utils/usageWindow.js — this counter never reset either.
+  const usage = await ensureDailyWindow(User, user);
+  // See ai.controller — same bug, same shared fix.
+  const limits = SUBSCRIPTION_PLANS[getPlanTier(user)];
   if (limits.atsScansPerDay === -1) return true;
-  return (user.usage?.atsScansToday ?? 0) < limits.atsScansPerDay;
+  return (usage.atsScansToday ?? 0) < limits.atsScansPerDay;
 };
 
 const incrementAtsScanUsage = async (userId) => {
@@ -34,7 +41,7 @@ const incrementAtsScanUsage = async (userId) => {
 const analyzeResume = async (req, res, next) => {
   let uploadedPath;
   try {
-    if (!checkAtsScanLimit(req.user)) {
+    if (!(await checkAtsScanLimit(req.user))) {
       return error(res, "You've used your free ATS scans for today. Upgrade for more.", 429);
     }
 
@@ -69,6 +76,12 @@ const analyzeResume = async (req, res, next) => {
     const report = await AtsReport.create({
       userId: req.user?._id,
       fileName,
+      // An anonymous report has no owner, so its subject can never come back
+      // and delete it. Give it a retention window instead of keeping their
+      // resume text forever; signed-in users keep theirs in the dashboard.
+      ...(req.user?._id
+        ? {}
+        : { expiresAt: new Date(Date.now() + ANON_REPORT_TTL_MS) }),
       ...result,
     });
 

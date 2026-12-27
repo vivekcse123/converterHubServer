@@ -2,6 +2,20 @@
 
 const { Document, Paragraph, TextRun, BorderStyle, Packer } = require("docx");
 
+/**
+ * Every run declared "Calibri" individually while the document itself declared
+ * no default font and shipped an empty fontTable. Anything not covered by an
+ * explicit run — a user's own typing after they open the file, table defaults,
+ * list markers — therefore fell back to whatever Word's default happened to be,
+ * so one document rendered in two typefaces.
+ *
+ * The family is unchanged on purpose: this makes the document internally
+ * consistent without moving a single glyph. Note the export still does not
+ * honour `resume.design.fontFamily` the way the PDF does — a separate issue,
+ * reported rather than silently changed, because fixing it alters line breaks.
+ */
+const DOCX_FONT = "Calibri";
+
 // Approximate per-template accent color, mirrored from the PDF export's
 // `TEMPLATE_STYLES` in `resume-pdf.service.js`, so a Word download and a PDF
 // download of the same resume agree on brand color.
@@ -35,7 +49,7 @@ function heading(title, accent) {
     spacing: { before: 260, after: 100 },
     border: { bottom: { style: BorderStyle.SINGLE, size: 6, color: accent, space: 4 } },
     children: [
-      new TextRun({ text: title.toUpperCase(), bold: true, size: 20, color: accent, font: "Calibri" }),
+      new TextRun({ text: title.toUpperCase(), bold: true, size: 20, color: accent, font: DOCX_FONT }),
     ],
   });
 }
@@ -43,7 +57,7 @@ function heading(title, accent) {
 function bodyPara(text, opts = {}) {
   return new Paragraph({
     spacing: { after: opts.after ?? 120 },
-    children: [new TextRun({ text, size: 21, font: "Calibri", ...opts.run })],
+    children: [new TextRun({ text, size: 21, font: DOCX_FONT, ...opts.run })],
   });
 }
 
@@ -51,7 +65,7 @@ function bulletPara(text) {
   return new Paragraph({
     bullet: { level: 0 },
     spacing: { after: 60 },
-    children: [new TextRun({ text, size: 21, font: "Calibri" })],
+    children: [new TextRun({ text, size: 21, font: DOCX_FONT })],
   });
 }
 
@@ -67,13 +81,13 @@ function buildDocxDocument(resume, templateId) {
   children.push(
     new Paragraph({
       spacing: { after: 40 },
-      children: [new TextRun({ text: p.fullName || "Your Name", bold: true, size: 40, font: "Calibri", color: "111827" })],
+      children: [new TextRun({ text: p.fullName || "Your Name", bold: true, size: 40, font: DOCX_FONT, color: "111827" })],
     }),
   );
   if (p.jobTitle) {
     children.push(new Paragraph({
       spacing: { after: 80 },
-      children: [new TextRun({ text: p.jobTitle, bold: true, size: 22, font: "Calibri", color: accent })],
+      children: [new TextRun({ text: p.jobTitle, bold: true, size: 22, font: DOCX_FONT, color: accent })],
     }));
   }
   const contactParts = [p.email, p.phone, p.location].filter(Boolean);
@@ -102,8 +116,8 @@ function buildDocxDocument(resume, templateId) {
         spacing: { after: 40 },
         tabStops: [{ type: "right", position: 9020 }],
         children: [
-          new TextRun({ text: titleLine, bold: true, size: 21, font: "Calibri" }),
-          new TextRun({ text: `\t${dateStr}`, size: 18, font: "Calibri", color: "6B7280" }),
+          new TextRun({ text: titleLine, bold: true, size: 21, font: DOCX_FONT }),
+          new TextRun({ text: `\t${dateStr}`, size: 18, font: DOCX_FONT, color: "6B7280" }),
         ],
       }));
       for (const bullet of exp.bullets || []) {
@@ -125,8 +139,8 @@ function buildDocxDocument(resume, templateId) {
         spacing: { after: edu.description?.trim() ? 40 : 120 },
         tabStops: [{ type: "right", position: 9020 }],
         children: [
-          new TextRun({ text: titleLine, bold: true, size: 21, font: "Calibri" }),
-          new TextRun({ text: `\t${dateStr}`, size: 18, font: "Calibri", color: "6B7280" }),
+          new TextRun({ text: titleLine, bold: true, size: 21, font: DOCX_FONT }),
+          new TextRun({ text: `\t${dateStr}`, size: 18, font: DOCX_FONT, color: "6B7280" }),
         ],
       }));
       if (edu.description?.trim()) children.push(bodyPara(edu.description, { after: 120 }));
@@ -143,8 +157,8 @@ function buildDocxDocument(resume, templateId) {
         spacing: { after: 40 },
         tabStops: [{ type: "right", position: 9020 }],
         children: [
-          new TextRun({ text: proj.name, bold: true, size: 21, font: "Calibri" }),
-          new TextRun({ text: `\t${dateStr}`, size: 18, font: "Calibri", color: "6B7280" }),
+          new TextRun({ text: proj.name, bold: true, size: 21, font: DOCX_FONT }),
+          new TextRun({ text: `\t${dateStr}`, size: 18, font: DOCX_FONT, color: "6B7280" }),
         ],
       }));
       for (const bullet of proj.bullets || []) {
@@ -163,8 +177,8 @@ function buildDocxDocument(resume, templateId) {
       children.push(new Paragraph({
         spacing: { after: 60 },
         children: [
-          ...(group.category ? [new TextRun({ text: `${group.category}: `, bold: true, size: 21, font: "Calibri" })] : []),
-          new TextRun({ text: group.items.join(", "), size: 21, font: "Calibri" }),
+          ...(group.category ? [new TextRun({ text: `${group.category}: `, bold: true, size: 21, font: DOCX_FONT })] : []),
+          new TextRun({ text: group.items.join(", "), size: 21, font: DOCX_FONT }),
         ],
       }));
     }
@@ -196,6 +210,13 @@ function buildDocxDocument(resume, templateId) {
   }
 
   return new Document({
+    // docDefaults — without this the runs above were the ONLY font declaration
+    // in the file, and anything else inherited Word's own default instead.
+    styles: {
+      default: {
+        document: { run: { font: DOCX_FONT } },
+      },
+    },
     sections: [{
       properties: { page: { margin: { top: 720, bottom: 720, left: 900, right: 900 } } },
       children,

@@ -15,6 +15,7 @@ const advancedPdf = require("../services/advanced-pdf.service");
 const extConverters = require("../services/extended-converters.service");
 const ocrService = require("../services/ocr.service");
 const storageService = require("../services/storage.service");
+const { withDownloadToken } = require("../utils/downloadToken");
 const queueService = require("../services/queue.service");
 const Job = require("../models/Job");
 const ConversionHistory = require("../models/ConversionHistory");
@@ -63,7 +64,9 @@ const logConversion = async (
 const buildDownloadUrl = (req, fileName) => {
   const base = process.env.BACKEND_URL ||
     `${req.headers["x-forwarded-proto"] || req.protocol}://${req.headers["x-forwarded-host"] || req.get("host")}`;
-  return `${base}/outputs/${fileName}`;
+  // Signed so guests can collect their own finished conversion without an
+  // account, while /outputs stays closed to everything else.
+  return withDownloadToken(`${base}/outputs/${fileName}`, fileName);
 };
 
 const cleanup = (filePath) => deleteFile(filePath);

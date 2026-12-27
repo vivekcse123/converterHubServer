@@ -29,9 +29,25 @@ const getUserJobs = async (req, res, next) => {
 // GET /api/jobs/:id  — single job status
 const getJob = async (req, res, next) => {
   try {
+    // Ownership must be part of the query, not an afterthought: a bare
+    // `{ _id }` lookup let an unauthenticated caller read *any* job by id —
+    // including a registered user's, exposing the server-side path of their
+    // uploaded file. Anonymous callers are scoped to their own session the
+    // same way `getUserJobs` scopes its listing, and can never be handed a
+    // job that belongs to an account.
     const filter = { _id: req.params.id };
-    if (req.user) filter.user = req.user._id;
+    if (req.user) {
+      filter.user = req.user._id;
+    } else {
+      const sessionId = req.headers["x-session-id"];
+      if (!sessionId) return error(res, "Job not found", 404);
+      filter.sessionId = sessionId;
+      filter.user = null; // matches jobs with no owner (anonymous conversions)
+    }
+
     const job = await Job.findOne(filter).lean();
+    // Deliberately 404, not 403, so the response never reveals that an id
+    // exists but belongs to someone else.
     if (!job) return error(res, "Job not found", 404);
 
     // If using BullMQ, enhance with real-time progress
