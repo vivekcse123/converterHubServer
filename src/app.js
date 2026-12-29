@@ -32,6 +32,7 @@ const publicRoutes       = require("./routes/public.routes");
 const resumeRoutes       = require("./routes/resume.routes");
 const portfolioRoutes    = require("./routes/portfolio.routes");
 const portfolioController = require("./controllers/portfolio.controller");
+const { optionalAuth } = require("./middleware/auth.middleware");
 const logger = require("./utils/logger");
 
 const app = express();
@@ -262,7 +263,10 @@ app.use(
 // serves them when the disk copy is absent. Static stays in front so images
 // already on disk (including ones committed to the repo) keep being served
 // without a database round trip.
-app.get("/portfolio-media/:userId/:filename", portfolioController.serveMedia);
+// optionalAuth so an authenticated owner is recognised (which only affects
+// caching headers — see the controller for why reads are not hard-gated).
+app.get("/portfolio-media/:userId/:filename", optionalAuth, portfolioController.serveMedia);
+app.head("/portfolio-media/:userId/:filename", optionalAuth, portfolioController.serveMedia);
 
 // ── Health ────────────────────────────────────────────────────────────────────
 // Public: returns only a simple OK status. Internal details gated by header.

@@ -64,6 +64,30 @@ const settle = ms => new Promise(r => setTimeout(r, ms));
 
 // ── Fixture ─────────────────────────────────────────────────────────────────
 
+
+// ── Test imagery ────────────────────────────────────────────────────────────
+//
+// `data:` URIs rather than files: `resolveMediaUrl()` passes them through
+// untouched (portfolio.model.ts:28), so the fixture needs no network, no
+// storage backend and no seeded upload. Real images matter here — overflow at
+// narrow widths is far likelier to come from an image than from text, and an
+// empty-image fixture silently measures the fallback path instead.
+const svg = (w, h, label, bg) =>
+  "data:image/svg+xml;utf8," + encodeURIComponent(
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">` +
+    `<rect width="${w}" height="${h}" fill="${bg}"/>` +
+    `<text x="50%" y="50%" fill="#ffffff" font-family="sans-serif" font-size="${Math.round(w / 12)}" ` +
+    `text-anchor="middle" dominant-baseline="middle">${label}</text></svg>`);
+
+// Intentionally large and wide: a 2400px-wide asset is what actually breaks a
+// 320px layout if a template is missing max-width:100%.
+const IMG = {
+  portrait: svg(800, 1000, "portrait", "#334155"),
+  cover:    svg(2400, 900, "cover", "#1e293b"),
+  project:  svg(1600, 1000, "project", "#2563eb"),
+  avatar:   svg(400, 400, "avatar", "#475569"),
+};
+
 const sec = (id, type, config) => ({ id, type, enabled: true, order: 0, config, style: {} });
 
 function fixtureSections() {
@@ -71,7 +95,7 @@ function fixtureSections() {
     sec("s-hero", "hero", {
       headline: "Priya Raghunathan",
       subheadline: "Senior product engineer building reliable interfaces for Indian fintech.",
-      photoUrl: "", coverUrl: "",
+      photoUrl: IMG.portrait, coverUrl: IMG.cover,
       ctaLabel: "See my work", ctaUrl: "#s-projects",
       secondaryCtaLabel: "Download CV", secondaryCtaUrl: "#s-resume",
       resumeCtaEnabled: true, availability: "Open to senior IC roles",
@@ -80,7 +104,7 @@ function fixtureSections() {
     sec("s-about", "about", {
       body: "Eleven years shipping payments and onboarding flows at scale. I care about latency budgets, accessible forms and the unglamorous parts of reliability.\n\nPreviously at a payments gateway handling peak festive traffic.",
       highlights: ["11 years in product engineering", "Payments & KYC systems", "WCAG 2.2 AA advocate"],
-      imageUrl: "",
+      imageUrl: IMG.cover,
     }),
     sec("s-skills", "skills", {
       groups: [
@@ -106,9 +130,9 @@ function fixtureSections() {
       items: [
         { id: "p1", title: "Ledgerline", description: "Double-entry ledger with an auditable event log.",
           url: "https://ledgerline.example.com", githubUrl: "https://github.com/example/ledgerline",
-          imageUrl: "", tags: ["TypeScript", "Postgres"], featured: true },
+          imageUrl: IMG.project, tags: ["TypeScript", "Postgres"], featured: true },
         { id: "p2", title: "Formwork", description: "Accessible form primitives for Angular.",
-          url: "", githubUrl: "https://github.com/example/formwork", imageUrl: "", tags: ["a11y"] },
+          url: "", githubUrl: "https://github.com/example/formwork", imageUrl: IMG.project, tags: ["a11y"] },
         // No links at all — must not render as a clickable card.
         { id: "p3", title: "Internal design system", description: "Client work under NDA.",
           url: "", githubUrl: "", imageUrl: "", tags: ["Design systems"] },
@@ -143,7 +167,7 @@ function fixtureSections() {
     }),
     sec("s-testimonials", "testimonials", {
       items: [{ id: "t1", quote: "Priya rebuilt our checkout and halved abandonment.",
-                author: "Anand Krishnamurthy", role: "VP Engineering, Razorbill", avatarUrl: "" }],
+                author: "Anand Krishnamurthy", role: "VP Engineering, Razorbill", avatarUrl: IMG.avatar }],
     }),
     sec("s-resume", "resume", {
       description: "A two-page PDF, updated this quarter.",
@@ -173,7 +197,7 @@ function fixture(templateId) {
     displayName: "Priya Raghunathan",
     tagline: "Senior product engineer - payments & accessibility",
     about: "Eleven years shipping payments and onboarding flows at scale.",
-    photoUrl: "", location: "Bengaluru, India",
+    photoUrl: IMG.portrait, location: "Bengaluru, India",
     email: "priya@example.com", phone: "+91 98450 11234",
     social: {
       linkedin: "linkedin.com/in/example", github: "github.com/example",
@@ -250,7 +274,33 @@ async function openPortfolio(browser, tpl, viewport) {
     .catch(() => {});
   await settle(900);
   await page.addStyleTag({ content: KILL_ANIM });
+  await forceImagesLoaded(page);
   return { page, errors };
+}
+
+/**
+ * Templates mark below-the-fold images `loading="lazy"`, so they report
+ * `naturalWidth 0` until scrolled into view and a fullPage capture can stitch
+ * past one before it paints. Force them eager, walk the page to trigger any
+ * remaining, then wait for decode — otherwise every image measurement and
+ * screenshot silently tests the empty state.
+ */
+async function forceImagesLoaded(page) {
+  await page.evaluate(async () => {
+    for (const img of document.querySelectorAll("img")) {
+      img.loading = "eager";
+      if (img.getAttribute("loading") === "lazy") img.setAttribute("loading", "eager");
+    }
+    const step = Math.round(window.innerHeight * 0.8);
+    for (let y = 0; y < document.documentElement.scrollHeight; y += step) {
+      window.scrollTo(0, y);
+      await new Promise(r => setTimeout(r, 40));
+    }
+    window.scrollTo(0, 0);
+    await Promise.all([...document.querySelectorAll("img")].map(i =>
+      i.complete ? Promise.resolve() : i.decode().catch(() => {})));
+  });
+  await settle(250);
 }
 
 /** Clicks one in-page link and reports where the page ended up. */
@@ -474,12 +524,36 @@ async function checkTemplate(browser, tpl) {
     !honoursOverride.noAbout && /Eleven years shipping payments/.test(honoursOverride.text),
     JSON.stringify(honoursOverride).slice(0, 160));
 
+  // Images: present, actually decoded, and constrained. The fixture ships a
+  // 2400px-wide cover and 1600px project shots precisely because an unconstrained
+  // asset is what breaks a 320px layout.
+  const imgs = await page.evaluate(() => {
+    const list = [...document.querySelectorAll("[data-pf-root] img")];
+    return {
+      count: list.length,
+      broken: list.filter(i => i.naturalWidth === 0)
+        .map(i => (i.getAttribute("alt") || i.src.slice(0, 40))).slice(0, 4),
+      // every image needs intrinsic dimensions or an aspect-ratio, or a lazy
+      // placeholder collapses the layout before load
+      unsized: list.filter(i => {
+        const cs = getComputedStyle(i);
+        return !(i.getAttribute("width") && i.getAttribute("height"))
+          && cs.aspectRatio === "auto";
+      }).map(i => (i.getAttribute("alt") || i.src.slice(0, 30))).slice(0, 4),
+    };
+  });
+  record(tpl, "images render", imgs.count > 0 && imgs.broken.length === 0,
+    `count=${imgs.count} broken=${JSON.stringify(imgs.broken)}`);
+  record(tpl, "images have reserved dimensions", imgs.unsized.length === 0,
+    JSON.stringify(imgs.unsized));
+
   record(tpl, "no runtime errors", errors.length === 0, JSON.stringify([...new Set(errors)].slice(0, 3)));
 
   // 8. Responsive: no horizontal overflow at any of the seven widths.
   for (const vp of VIEWPORTS) {
     await page.setViewport({ width: vp.width, height: vp.height });
     await settle(320);
+    await forceImagesLoaded(page);
     const over = await page.evaluate(w => {
       const de = document.documentElement;
       const offenders = [];
@@ -542,6 +616,7 @@ async function checkTemplate(browser, tpl) {
     for (const w of SHOT_WIDTHS) {
       await page.setViewport({ width: w, height: Math.round(w * 0.72) });
       await settle(420);
+      await forceImagesLoaded(page);
       await page.evaluate(() => window.scrollTo({ top: 0, behavior: "auto" }));
       await settle(220);
       const file = path.join(SHOT_DIR, `${tpl}-${w}.png`);

@@ -189,20 +189,98 @@ async function storePortfolioImage(userId, buffer, kind) {
  * cannot address another's image, and the filename is validated to a bare
  * basename so no path can escape.
  */
+/**
+ * Whether a user's portfolio is live, cached briefly.
+ *
+ * Every image request would otherwise cost a second query. 30 seconds is short
+ * enough that an unpublish takes effect almost immediately, and the cache is
+ * cleared outright by publish/unpublish so the common case is instant.
+ */
+const PUBLIC_STATE_TTL_MS = 30_000;
+const publicStateCache = new Map();
+
+function invalidatePublicState(userId) {
+  publicStateCache.delete(String(userId));
+}
+
+async function ownerPortfolioIsPublic(userId) {
+  const key = String(userId);
+  const hit = publicStateCache.get(key);
+  if (hit && hit.expires > Date.now()) return hit.value;
+
+  const live = await Portfolio.exists({
+    userId, isPublic: true, status: "published", isHidden: { $ne: true }, deletedAt: null,
+  });
+  const value = !!live;
+  publicStateCache.set(key, { value, expires: Date.now() + PUBLIC_STATE_TTL_MS });
+  return value;
+}
+
+/**
+ * GET/HEAD /portfolio-media/:userId/:filename — the fallback behind express.static.
+ *
+ * ── On access control ──────────────────────────────────────────────────────
+ *
+ * Reads are by capability URL: the filename is a server-generated UUID, so the
+ * path is unguessable, and it is always scoped by (userId, filename) so one
+ * account's id can never address another's image.
+ *
+ * Reads are deliberately NOT hard-gated on the portfolio being published. The
+ * builder previews a draft with plain `<img src>` tags, which carry no
+ * Authorization header, so gating would leave every unpublished portfolio
+ * showing broken images in its own editor. Closing that properly needs signed
+ * URLs, which would change the stored URL format and break existing links.
+ *
+ * What visibility does change is caching: a live portfolio's images are
+ * `public, immutable` and may be held by shared caches, while a draft's are
+ * `private, no-store` and marked noindex, so an unpublished image is never
+ * retained by a CDN or surfaced by a crawler.
+ *
+ * ── On memory ──────────────────────────────────────────────────────────────
+ *
+ * Metadata is fetched first and the bytes only when they are actually going to
+ * be written. A conditional request that revalidates, and every HEAD, therefore
+ * costs no image memory at all.
+ */
 const serveMedia = async (req, res, next) => {
   try {
     const { userId, filename } = req.params;
     if (!filename || filename !== path.basename(filename)) return res.status(400).end();
     if (!mongoose.Types.ObjectId.isValid(userId)) return res.status(404).end();
 
-    const doc = await PortfolioMedia.findOne({ userId, filename }).lean();
-    if (!doc || !doc.data) return res.status(404).end();
+    const meta = await PortfolioMedia.findOne({ userId, filename }).select("-data").lean();
+    if (!meta) return res.status(404).end();
 
-    res.setHeader("Content-Type", doc.contentType || "image/webp");
+    // Strong ETag: filenames are content-addressed UUIDs that are never reused,
+    // so a given (id, size) pair always denotes the same bytes.
+    const etag = `"${meta._id}-${meta.size}"`;
+    const isOwner = req.user && String(req.user._id) === String(userId);
+    const isLive = await ownerPortfolioIsPublic(userId);
+
+    res.setHeader("ETag", etag);
+    res.setHeader("Content-Type", meta.contentType || "image/webp");
     res.setHeader("X-Content-Type-Options", "nosniff");
-    // Content-addressed UUID filenames are never reused, so this is safe.
-    res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
-    res.send(doc.data.buffer ? Buffer.from(doc.data.buffer) : doc.data);
+    res.setHeader("Last-Modified", new Date(meta.updatedAt || meta.createdAt).toUTCString());
+
+    if (isLive) {
+      res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+    } else {
+      // Draft or unpublished: never let a shared cache keep it, never index it.
+      res.setHeader("Cache-Control", "private, no-store, max-age=0, must-revalidate");
+      res.setHeader("X-Robots-Tag", "noindex, noimageindex");
+    }
+    if (isOwner) res.setHeader("X-Media-Owner", "true");
+
+    // Revalidation: answer before the bytes are ever read out of Mongo.
+    if (req.headers["if-none-match"] === etag) return res.status(304).end();
+
+    res.setHeader("Content-Length", String(meta.size));
+    if (req.method === "HEAD") return res.end();
+
+    const full = await PortfolioMedia.findById(meta._id).select("data").lean();
+    if (!full || !full.data) return res.status(404).end();
+    const buf = Buffer.isBuffer(full.data) ? full.data : Buffer.from(full.data.buffer || full.data);
+    res.end(buf);
   } catch (err) { next(err); }
 };
 
@@ -331,6 +409,7 @@ const publish = async (req, res, next) => {
     // public route returning 404.
     doc.isPublic    = true;
     await doc.save();
+    invalidatePublicState(req.user._id);
 
     success(res, { portfolio: decorate(withDraft(doc.toObject())) });
   } catch (err) { next(err); }
@@ -345,6 +424,7 @@ const unpublish = async (req, res, next) => {
       { new: true }
     ).lean();
     if (!doc) return error(res, "Portfolio not found", 404);
+    invalidatePublicState(req.user._id);
     success(res, { portfolio: decorate(withDraft(doc)) });
   } catch (err) { next(err); }
 };

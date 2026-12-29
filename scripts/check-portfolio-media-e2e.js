@@ -183,6 +183,48 @@ const fetchImage = async (url) => {
     publicAfter.bytes === first.bytes && publicAfter.buf.equals(first.buf),
     `${first.bytes}B -> ${publicAfter.bytes}B`);
 
+  // ── 6b. Caching: ETag, 304, HEAD, and visibility-aware directives ──────
+  const headReq = await fetch(`${ORIGIN}${projectUrl}`, { method: "HEAD" });
+  check("HEAD returns metadata without a body",
+    headReq.status === 200 && headReq.headers.get("etag") && headReq.headers.get("content-length"),
+    `etag=${headReq.headers.get("etag")} len=${headReq.headers.get("content-length")}`);
+
+  const full = await fetch(`${ORIGIN}${projectUrl}`);
+  const etag = full.headers.get("etag");
+  check("response carries a strong ETag", !!etag && !etag.startsWith("W/"), etag);
+
+  const revalidated = await fetch(`${ORIGIN}${projectUrl}`, { headers: { "If-None-Match": etag } });
+  check("conditional request returns 304 (bytes never read)", revalidated.status === 304, `HTTP ${revalidated.status}`);
+
+  // The portfolio is published at this point, so images may be shared-cached.
+  check("published portfolio images are publicly cacheable",
+    /public/.test(full.headers.get("cache-control") || "") && /immutable/.test(full.headers.get("cache-control") || ""),
+    full.headers.get("cache-control"));
+
+  // Unpublish and confirm the directives flip to private + noindex.
+  await api("POST", "/portfolio/unpublish", { token });
+  const draftRes = await fetch(`${ORIGIN}${projectUrl}`);
+  check("unpublished portfolio images are not shared-cached",
+    /private|no-store/.test(draftRes.headers.get("cache-control") || ""),
+    draftRes.headers.get("cache-control"));
+  check("unpublished portfolio images are marked noindex",
+    /noindex/.test(draftRes.headers.get("x-robots-tag") || ""),
+    draftRes.headers.get("x-robots-tag"));
+  await api("POST", "/portfolio/publish", { token });
+  const rePub = await fetch(`${ORIGIN}${projectUrl}`);
+  check("republishing restores public caching",
+    /public/.test(rePub.headers.get("cache-control") || ""), rePub.headers.get("cache-control"));
+
+  // ── 6c. Concurrent uploads ──────────────────────────────────────────────
+  const burst = await Promise.all([1, 2, 3, 4, 5, 6].map(async (n) =>
+    uploadImage(token, await makePng(300 + n, 300 + n, { r: n * 30, g: 60, b: 120 }), "cover", `burst-${n}.png`)));
+  const urls = burst.map((b) => b.json?.data?.url).filter(Boolean);
+  check("six concurrent uploads all succeed", urls.length === 6, `${urls.length}/6`);
+  check("concurrent uploads get distinct URLs", new Set(urls).size === 6, `${new Set(urls).size} unique`);
+  const burstServed = await Promise.all(urls.map((u) => fetchImage(u)));
+  check("every concurrently uploaded image serves", burstServed.every((r) => r.status === 200 && r.bytes > 0),
+    burstServed.map((r) => r.status).join(","));
+
   // ── 7. Replace and delete ───────────────────────────────────────────────
   const replacement = await makePng(500, 500, { r: 10, g: 10, b: 10 });
   const rep = await uploadImage(token, replacement, "avatar", "replacement.png");

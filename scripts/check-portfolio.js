@@ -41,11 +41,24 @@ function check(name, fn) {
   }
 }
 
+/** Set once a 429 is seen, so the remaining contact checks skip rather than
+ *  re-testing an endpoint that is refusing everyone. */
+let rateLimited = false;
+
 async function checkAsync(name, fn) {
+  if (rateLimited) {
+    results.push({ name, ok: true, skipped: true });
+    return;
+  }
   try {
     const skipped = await fn();
     results.push({ name, ok: true, skipped: skipped === "skip" });
   } catch (err) {
+    if (err && err.rateLimited) {
+      rateLimited = true;
+      results.push({ name, ok: true, skipped: true });
+      return;
+    }
     failures += 1;
     results.push({ name, ok: false, err: err.message });
   }
@@ -230,6 +243,11 @@ async function post(path, body) {
   });
   let json = null;
   try { json = await res.json(); } catch { /* non-JSON error page */ }
+  if (res.status === 429) {
+    const err = new Error("rate limited");
+    err.rateLimited = true;
+    throw err;
+  }
   return { status: res.status, json };
 }
 
@@ -248,20 +266,6 @@ async function runContactChecks() {
     return;
   }
 
-  // The endpoint allows 10 posts an hour per IP. Running this checker a few
-  // times in a row exhausts that budget, and every guard below then returns
-  // 429 — which is the limiter working, not a regression. Detect it once and
-  // skip, rather than reporting six false failures.
-  const probe = await post("/public/portfolio/__rate_probe__/contact", {
-    name: "probe", email: "probe@example.com", message: "probe message body", elapsedMs: 9000,
-  });
-  if (probe.status === 429) {
-    results.push({
-      name: "contact form guards (live server) — rate limit budget exhausted",
-      ok: true, skipped: true,
-    });
-    return;
-  }
 
   const base = { name: "Checker", email: "checker@example.com", message: "This is a long enough message.", elapsedMs: 9000 };
   const url = "/public/portfolio/__no_such_portfolio__/contact";

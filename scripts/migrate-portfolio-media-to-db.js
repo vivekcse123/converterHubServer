@@ -43,6 +43,11 @@ const MAX_BYTES = 8 * 1024 * 1024;
   await mongoose.connect(DB);
   const PortfolioMedia = require("../src/models/PortfolioMedia");
 
+  // One query up front rather than a lookup per file.
+  const users = await mongoose.connection.db.collection("users")
+    .find({}, { projection: { _id: 1 } }).toArray();
+  const knownUsers = new Set(users.map((u) => String(u._id)));
+
   const rows = [];
   for (const userId of fs.readdirSync(MEDIA_DIR)) {
     const userDir = path.join(MEDIA_DIR, userId);
@@ -59,6 +64,15 @@ const MAX_BYTES = 8 * 1024 * 1024;
       const already = await PortfolioMedia.exists({ userId, filename });
       if (already) { rows.push({ userId, filename, size, action: "skip: already stored" }); continue; }
       if (size > MAX_BYTES) { rows.push({ userId, filename, size, action: "SKIP: over 8MB" }); continue; }
+
+      // Only migrate media belonging to an account that still exists in the
+      // TARGET database. A developer machine accumulates files from deleted
+      // test accounts, and carrying those into production would be importing
+      // other environments' rubbish into customer data.
+      if (!knownUsers.has(userId)) {
+        rows.push({ userId, filename, size, action: "skip: orphan (no such user)" });
+        continue;
+      }
 
       if (APPLY) {
         await PortfolioMedia.create({
@@ -79,9 +93,10 @@ const MAX_BYTES = 8 * 1024 * 1024;
     console.log(`  ${r.action.padEnd(22)} ${r.userId}/${r.filename}${r.size ? `  ${r.size}B` : ""}`);
   }
   const migrated = rows.filter((r) => r.action.startsWith("migrated") || r.action.startsWith("would")).length;
+  const orphans = rows.filter((r) => r.action.startsWith("skip: orphan")).length;
   const skipped = rows.length - migrated;
   console.log(line);
-  console.log(`${migrated} ${APPLY ? "migrated" : "to migrate"}, ${skipped} skipped, ${rows.length} files seen`);
+  console.log(`${migrated} ${APPLY ? "migrated" : "to migrate"}, ${skipped} skipped (${orphans} orphaned), ${rows.length} files seen`);
   if (!APPLY) console.log("Dry run — nothing written. Re-run with --apply.");
   console.log(line);
 
