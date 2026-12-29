@@ -185,7 +185,7 @@ const wordToPdf = async (docxPath) => {
  * Extract text from a PDF and generate a basic DOCX.
  */
 const pdfToWord = async (pdfPath) => {
-  const pdfParse = require("pdf-parse");
+  const pdfParse = require("../utils/pdfText");
   const {
     Document,
     Packer,
@@ -284,7 +284,7 @@ async function unlockPdf(pdfPath, password = "") {
  * Strategy:
  *   1. Try qpdf binary (AES-256, preserves all content)
  *   2. Fall back to pdfkit v0.15 with userPassword/ownerPassword (AES-128)
- *      — extracts text via pdf-parse and recreates the document.
+ *      — extracts text via pdfjs and recreates the document.
  *
  * @param {string} pdfPath
  * @param {string} userPassword
@@ -311,7 +311,7 @@ async function protectPdf(pdfPath, userPassword, ownerPassword) {
   }
 
   // ── Attempt 2: pdfkit AES-128 (text-based, layout not preserved) ─────────
-  const pdfParse = require("pdf-parse");
+  const pdfParse = require("../utils/pdfText");
   let textContent = "";
   try {
     const srcBytes = await fse.readFile(pdfPath);

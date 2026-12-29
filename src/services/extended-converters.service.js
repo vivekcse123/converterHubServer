@@ -2,7 +2,7 @@
 const fse = require("fs-extra");
 const path = require("path");
 const sharp = require("sharp");
-const pdfParse = require("pdf-parse");
+const pdfParse = require("../utils/pdfText");
 const { PDFDocument, rgb, StandardFonts } = require("pdf-lib");
 const PDFKit = require("pdfkit");
 const { v4: uuidv4 } = require("uuid");
@@ -125,14 +125,34 @@ const pdfToEpub = async (
     .split("\n\n")
     .filter((p) => p.trim().length > 10);
   const Epub = require("epub-gen-memory").default || require("epub-gen-memory");
-  const content = paragraphs.map((p, i) => ({
+  const escapeHtml = (v) =>
+    String(v).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+  let content = paragraphs.map((p, i) => ({
     title: `Section ${i + 1}`,
-    content: `<p>${p.replace(/\n/g, " ").trim()}</p>`,
+    content: `<p>${escapeHtml(p.replace(/\n/g, " ").trim())}</p>`,
   }));
-  const epubBuf = await Epub({ title, author, content });
+  // A short or sparse PDF can yield no qualifying paragraphs; epub-gen-memory
+  // rejects an empty chapter list, so fall back to the whole extracted text.
+  if (!content.length) {
+    const whole = data.text.replace(/\s+/g, " ").trim();
+    content = [{
+      title: "Document",
+      content: `<p>${escapeHtml(whole || "This PDF contained no extractable text.")}</p>`,
+    }];
+  }
+
+  // `content` is epub-gen-memory's SECOND POSITIONAL argument, not an option.
+  // Passing it inside the options object meant the library always received
+  // `undefined` and threw — this tool could never have produced an EPUB.
+  const epubOut = await Epub({ title, author }, content);
+  // v1.1.2 resolves to a Blob; older signatures resolved to a Buffer.
+  const epubBuf = typeof epubOut?.arrayBuffer === "function"
+    ? Buffer.from(await epubOut.arrayBuffer())
+    : Buffer.from(epubOut);
   const fileName = `epub-${uid()}.epub`;
   const outputPath = outPath(fileName);
-  await fse.writeFile(outputPath, Buffer.from(epubBuf));
+  await fse.writeFile(outputPath, epubBuf);
   const stat = await fse.stat(outputPath);
   return { outputPath, fileName, size: stat.size };
 };

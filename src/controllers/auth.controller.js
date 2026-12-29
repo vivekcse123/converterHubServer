@@ -227,10 +227,10 @@ const logout = async (req, res, next) => {
   try {
     const { refreshToken } = req.body;
     if (req.user && refreshToken) {
-      req.user.refreshTokens = (req.user.refreshTokens || []).filter(
-        (t) => t.token !== refreshToken,
-      );
-      await req.user.save({ validateBeforeSave: false });
+      // req.user is a lean object from `protect` — update through the model.
+      await User.findByIdAndUpdate(req.user._id, {
+        $pull: { refreshTokens: { token: refreshToken } },
+      });
     }
     success(res, {}, "Logged out successfully");
   } catch (err) {
@@ -241,8 +241,9 @@ const logout = async (req, res, next) => {
 // POST /api/auth/logout-all
 const logoutAll = async (req, res, next) => {
   try {
-    req.user.refreshTokens = [];
-    await req.user.save({ validateBeforeSave: false });
+    // req.user is a lean object from `protect`, so it has no .save();
+    // clear the sessions through the model (which also busts the user cache).
+    await User.findByIdAndUpdate(req.user._id, { $set: { refreshTokens: [] } });
     success(res, {}, "Logged out from all devices");
   } catch (err) {
     next(err);

@@ -1,18 +1,14 @@
 "use strict";
 const crypto = require("crypto");
 const User   = require("../models/User");
-const { getRazorpay } = require("../config/razorpay");
+const { getRazorpay, getPublicKeyId, getCredentials } = require("../config/razorpay");
 const { success, error } = require("../utils/response");
 const logger = require("../utils/logger");
 
-const PREMIUM_TEMPLATE_IDS = [
-  "ats-professional", "modern-professional", "tech",
-  "executive-elite", "creative-portfolio-pro",
-  "startup-founder",
-  "photo-government", "photo-executive",
-  "sales-achiever",
-];
-const TEMPLATE_PRICE_PAISE = 2900; // ₹29 in paise
+// Shared with resume-pdf.service.js's watermark gate. This file used to carry
+// its own 9-id copy while the gallery shipped 22, so 13 premium templates were
+// advertised at ₹29 but rejected here as "not a premium template".
+const { PREMIUM_TEMPLATE_IDS, TEMPLATE_PRICE_PAISE } = require("../config/premiumTemplates");
 
 // POST /api/payments/create-order
 const createOrder = async (req, res, next) => {
@@ -44,7 +40,7 @@ const createOrder = async (req, res, next) => {
       orderId:    order.id,
       amount:     order.amount,
       currency:   order.currency,
-      keyId:      process.env.RAZORPAY_KEY_ID,
+      keyId:      getPublicKeyId(),
       templateId,
     });
   } catch (err) {
@@ -67,13 +63,35 @@ const verifyPayment = async (req, res, next) => {
 
     // Verify Razorpay HMAC signature — NEVER trust the client alone
     const expected = crypto
-      .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
+      .createHmac("sha256", getCredentials().keySecret)
       .update(`${razorpay_order_id}|${razorpay_payment_id}`)
       .digest("hex");
 
     if (expected !== razorpay_signature) {
       logger.warn(`Payment signature mismatch for order ${razorpay_order_id} by user ${req.user._id}`);
       return error(res, "Payment verification failed — signature mismatch.", 400);
+    }
+
+    // The signature covers only `order_id|payment_id`; `templateId` is an
+    // unsigned body field. Without re-fetching the order, one genuine ₹29
+    // payment could be replayed once per premium template — the ownership
+    // check below is keyed per templateId, so each replay looked like a new
+    // purchase — unlocking the entire premium catalogue for ₹29. The same
+    // string is also signed by /api/subscriptions/verify-lifetime, so the
+    // amount check keeps the two endpoints from being interchangeable.
+    const order = await getRazorpay().orders.fetch(razorpay_order_id);
+
+    if (order.notes?.templateId !== templateId) {
+      logger.warn(`Template verify rejected: order ${razorpay_order_id} is for "${order.notes?.templateId}", claimed "${templateId}"`);
+      return error(res, "This payment is not for the requested template.", 400);
+    }
+    if (order.notes?.userId && order.notes.userId !== req.user._id.toString()) {
+      logger.warn(`Template verify rejected: order ${razorpay_order_id} belongs to ${order.notes.userId}, caller ${req.user._id}`);
+      return error(res, "This payment does not belong to your account.", 403);
+    }
+    if (Number(order.amount) !== TEMPLATE_PRICE_PAISE) {
+      logger.warn(`Template verify rejected: order ${razorpay_order_id} amount ${order.amount} != ${TEMPLATE_PRICE_PAISE}`);
+      return error(res, "Payment amount does not match the template price.", 400);
     }
 
     // Idempotent: if already purchased, just return success

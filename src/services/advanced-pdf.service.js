@@ -1,6 +1,6 @@
 "use strict";
 const { PDFDocument, rgb, StandardFonts, degrees } = require("pdf-lib");
-const pdfParse = require("pdf-parse");
+const pdfParse = require("../utils/pdfText");
 const fse = require("fs-extra");
 const path = require("path");
 const { v4: uuidv4 } = require("uuid");
@@ -102,24 +102,48 @@ const watermarkPdf = async (
   const srcBytes = await fse.readFile(pdfPath);
   const pdfDoc = await PDFDocument.load(srcBytes);
   const font = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
+
+  // Every option arrives as a string from multipart form data. `opacity` and
+  // `rotation` were already coerced but `fontSize` was not, so pdf-lib threw
+  // "`size` must be of type `number`" and the whole request 500'd — this tool
+  // was failing for every caller that set a font size.
+  const sizeNum = Number.parseFloat(fontSize);
+  const size = Number.isFinite(sizeNum) && sizeNum > 0 ? sizeNum : 60;
+  const opacityNum = Number.parseFloat(opacity);
+  const alpha = Number.isFinite(opacityNum) ? Math.min(1, Math.max(0.01, opacityNum)) : 0.3;
+  const rotationNum = Number.parseFloat(rotation);
+  const angle = Number.isFinite(rotationNum) ? rotationNum : 45;
+
+  // Named colours stay supported; the UI sends a hex value from its colour
+  // picker, which previously fell through to the gray default silently.
   const colorMap = {
     gray: rgb(0.5, 0.5, 0.5),
     red: rgb(0.8, 0.1, 0.1),
     blue: rgb(0.1, 0.1, 0.8),
+    black: rgb(0, 0, 0),
+    green: rgb(0.1, 0.6, 0.2),
   };
-  const fillColor = colorMap[color] || rgb(0.5, 0.5, 0.5);
+  const parseHex = (value) => {
+    const m = /^#?([0-9a-f]{6}|[0-9a-f]{3})$/i.exec(String(value).trim());
+    if (!m) return null;
+    let hex = m[1];
+    if (hex.length === 3) hex = hex.split("").map((c) => c + c).join("");
+    const int = Number.parseInt(hex, 16);
+    return rgb(((int >> 16) & 255) / 255, ((int >> 8) & 255) / 255, (int & 255) / 255);
+  };
+  const fillColor = colorMap[color] || parseHex(color) || rgb(0.5, 0.5, 0.5);
 
   for (const page of pdfDoc.getPages()) {
     const { width, height } = page.getSize();
-    const textWidth = font.widthOfTextAtSize(text, fontSize);
+    const textWidth = font.widthOfTextAtSize(text, size);
     page.drawText(text, {
       x: (width - textWidth) / 2,
       y: height / 2,
-      size: fontSize,
+      size,
       font,
       color: fillColor,
-      opacity: parseFloat(opacity),
-      rotate: degrees(parseFloat(rotation)),
+      opacity: alpha,
+      rotate: degrees(angle),
     });
   }
   return saveDoc(pdfDoc, "watermarked");

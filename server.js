@@ -12,6 +12,7 @@ const { initQueue } = require("./src/services/queue.service");
 const { scheduleSelfPing } = require("./src/utils/selfPing");
 const { recoverStuckJobs } = require("./src/utils/jobRecovery");
 const { scheduleSubscriptionReminders } = require("./src/utils/subscriptionReminder");
+const { describeConfig: describeRazorpayConfig } = require("./src/config/razorpay");
 const { warmup: warmupPdf } = require("./src/controllers/resume.controller");
 
 const PORT = process.env.PORT || 3000;
@@ -61,6 +62,37 @@ const startServer = async () => {
       scheduleSubscriptionReminders();
     } catch (err) {
       logger.warn("Subscription reminder scheduler failed:", err.message);
+    }
+
+    // Payments configuration banner. Secret-free: the key id is redacted and
+    // only booleans are printed for the secrets. A missing webhook secret is
+    // logged as an error rather than a warning because it silently disables
+    // every subscription state transition — activation, renewal, cancellation
+    // and expiry all arrive by webhook and nothing else writes them.
+    try {
+      const cfg = describeRazorpayConfig();
+      logger.info(
+        `Razorpay: mode=${cfg.mode} key=${cfg.keyId} secret=${cfg.keySecretSet ? "set" : "MISSING"} ` +
+        `plans(monthly=${cfg.planMonthly}, yearly=${cfg.planYearly})`,
+      );
+      if (!cfg.webhookSecretSet) {
+        logger.error(
+          `Razorpay webhook secret (${cfg.varNames.webhookSecret}) is NOT set. ` +
+          "/api/webhooks/razorpay will reject every delivery with 500, so no " +
+          "renewal, cancellation or expiry will ever be recorded. Subscriptions " +
+          "will not work correctly until this is configured.",
+        );
+      }
+      if (!cfg.planMonthly || cfg.planMonthly === "(not created)" ||
+          !cfg.planYearly  || cfg.planYearly  === "(not created)") {
+        logger.warn(
+          `Razorpay plan ids are not configured for mode=${cfg.mode} ` +
+          `(${cfg.varNames.planMonthly} / ${cfg.varNames.planYearly}). ` +
+          "Subscription checkout will fail until they are created and set.",
+        );
+      }
+    } catch (err) {
+      logger.error(`Razorpay configuration invalid: ${err.message}`);
     }
 
     httpServer.listen(PORT, () => {

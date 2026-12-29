@@ -16,3 +16,14 @@ server-*.txt
 stdout.txt
 stderr.txt
 
+
+# Screenshot output from scripts/ui-shots.js (local verification artefacts)
+.ui-shots/
+
+# Portfolio seed backups — these are snapshots of real customer portfolio
+# documents and contain personal contact details. Never commit them.
+scripts/.backups/
+
+# Runtime user uploads (profile photos, project images) written by the
+# portfolio image endpoint. User content, not source.
+portfolio-media/

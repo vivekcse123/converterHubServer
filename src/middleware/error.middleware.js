@@ -42,6 +42,26 @@ const classifyError = (err) => {
     return { statusCode: 400, message: "The file appears to be corrupted or invalid. Please try a different file." };
   }
 
+  // Upload rejected by server-side magic-byte validation, or an unsupported
+  // declared type. The caller sent the wrong bytes, so this is a 400 — it was
+  // previously falling through to a generic 500, which read as a server fault
+  // for what is an ordinary "wrong file" mistake.
+  if (
+    msg.includes("doesn't match the declared type") ||
+    msg.includes("does not match the declared type") ||
+    msg.includes("unsupported file type")
+  ) {
+    return {
+      statusCode: 400,
+      message: "That file doesn't look like the type it claims to be. Please upload a valid file and try again.",
+    };
+  }
+
+  // Zero-byte upload
+  if (msg.includes("empty file") || msg.includes("file is empty")) {
+    return { statusCode: 400, message: "That file is empty. Please choose a different file." };
+  }
+
   // Empty / no pages
   if (msg.includes("no pages") || msg.includes("empty pdf") || msg.includes("0 pages")) {
     return { statusCode: 400, message: "The PDF file appears to be empty (0 pages). Please check the file and try again." };
@@ -72,6 +92,16 @@ const classifyError = (err) => {
     return { statusCode: 500, message: "The converted file could not be retrieved. Please try again." };
   }
 
+  // A dependency failed to load (e.g. a native module was never built on this
+  // host). Nothing the user can do about it, so say so plainly instead of
+  // surfacing a module-resolution error.
+  if (code === "MODULE_NOT_FOUND" || msg.includes("cannot find module")) {
+    return {
+      statusCode: 503,
+      message: "This tool is temporarily unavailable. Please try another tool or check back shortly.",
+    };
+  }
+
   // Network / connection errors
   if (code === "ECONNREFUSED" || code === "ENOTFOUND" || code === "ECONNRESET") {
     return { statusCode: 503, message: "A connection error occurred. Please check your network and try again." };
@@ -91,6 +121,32 @@ const classifyError = (err) => {
 };
 
 /**
+ * Strip anything that reveals the server's filesystem or internals before a
+ * message is sent to a client. Guest-facing tools surface raw conversion
+ * errors, and some underlying libraries embed absolute paths and require
+ * stacks in `err.message` — the full detail still goes to the logs, but it
+ * must never reach the response body.
+ */
+const scrubPaths = (message) => {
+  if (typeof message !== "string" || !message) return "An error occurred";
+
+  // Stack traces / require stacks are multi-line — keep only the headline.
+  let out = message.split("\n")[0].trim();
+
+  out = out
+    // POSIX absolute paths (/Users/..., /app/src/..., /var/folders/...)
+    .replace(/(?:\/[\w.@~-]+){2,}\/?/g, "[path]")
+    // Windows absolute paths
+    .replace(/[A-Za-z]:\\[^\s"')]+/g, "[path]")
+    // Leftover relative module paths
+    .replace(/\.{1,2}\/[\w./-]+/g, "[path]")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+
+  return out || "An error occurred";
+};
+
+/**
  * Centralized error handler — must come after all routes.
  */
 const errorHandler = (err, req, res, _next) => {
@@ -104,7 +160,7 @@ const errorHandler = (err, req, res, _next) => {
   if (classified) {
     return res.status(classified.statusCode).json({
       success: false,
-      message: classified.message,
+      message: scrubPaths(classified.message),
     });
   }
 
@@ -132,7 +188,7 @@ const errorHandler = (err, req, res, _next) => {
     success: false,
     message:
       isClientError || process.env.NODE_ENV !== "production"
-        ? err.message || "An error occurred"
+        ? scrubPaths(err.message)
         : "An unexpected error occurred. Please try again.",
   });
 };
@@ -147,4 +203,4 @@ const notFoundHandler = (req, res) => {
   });
 };
 
-module.exports = { errorHandler, notFoundHandler, classifyError };
+module.exports = { errorHandler, notFoundHandler, classifyError, scrubPaths };

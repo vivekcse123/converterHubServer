@@ -1,13 +1,12 @@
 "use strict";
 const { error } = require("../utils/response");
+const { resolveIsPro } = require("../utils/entitlement");
 
 const requiresPro = (req, res, next) => {
-  const sub = req.user?.subscription;
-  const isAdmin = ["admin", "superadmin"].includes(req.user?.role);
-  const isPro   = isAdmin || (sub?.status === "active" && ["monthly", "yearly", "lifetime"].includes(sub?.plan));
-
-  if (!isPro) {
-    return error(res, "This feature requires a Pro subscription. Upgrade at /resume-builder/pricing.", 403);
+  // Shared, time-aware check — this used to test `status === "active"` alone,
+  // which kept granting Pro on a subscription whose period had long elapsed.
+  if (!resolveIsPro(req.user)) {
+    return error(res, "This feature requires a Pro subscription. Upgrade at /pricing.", 403);
   }
   next();
 };

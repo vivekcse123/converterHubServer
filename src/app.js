@@ -10,9 +10,13 @@ const {
   errorHandler,
   notFoundHandler,
 } = require("./middleware/error.middleware");
-const { globalRateLimiter } = require("./middleware/rateLimit.middleware");
+const { globalRateLimiter,
+  downloadRateLimiter,
+} = require("./middleware/rateLimit.middleware");
+const { outputAccess } = require("./middleware/outputAccess.middleware");
 
 const authRoutes = require("./routes/auth.routes");
+const guestRoutes = require("./routes/guest.routes");
 const converterRoutes = require("./routes/converter.routes");
 const historyRoutes = require("./routes/history.routes");
 const adminRoutes = require("./routes/admin.routes");
@@ -27,6 +31,8 @@ const shareRoutes        = require("./routes/share.routes");
 const publicRoutes       = require("./routes/public.routes");
 const resumeRoutes       = require("./routes/resume.routes");
 const portfolioRoutes    = require("./routes/portfolio.routes");
+const portfolioController = require("./controllers/portfolio.controller");
+const { optionalAuth } = require("./middleware/auth.middleware");
 const logger = require("./utils/logger");
 
 const app = express();
@@ -87,6 +93,9 @@ app.use(
     origin: corsOrigins,
     methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"],
     allowedHeaders: ["Content-Type", "Authorization"],
+    // Without this the browser hides the header from fetch(), so the resume
+    // builder could not read the exported PDF's confirmed page count.
+    exposedHeaders: ["X-Resume-Page-Count"],
     credentials: true,
   }),
 );
@@ -136,21 +145,31 @@ app.use((req, res, next) => {
 app.use(compression({ level: 6, threshold: 512 }));
 // Resume JSON bodies can be large (embedded base64 images); other API routes
 // do not need more than 1 MB. Keep the global limit low and override per-route.
-app.use((req, _res, next) => {
-  let limit = "1mb";
-  if (req.path === "/api/resume/render-html") limit = "5mb";
-  else if (req.path.startsWith("/api/resume")) limit = "2mb";
+// The parsers are built once at startup rather than per request. Calling
+// express.json() inside the handler re-created a parser (and re-compiled its
+// options) on every single request; there are only four distinct variants, so
+// they are prepared up front and selected per path.
+//
+// The Razorpay webhook HMAC must be verified against the exact bytes Razorpay
+// sent, not `JSON.stringify(req.body)` — re-serializing the already-parsed
+// object can differ from the original payload (key order, whitespace, number
+// formatting), causing genuine webhooks to fail signature checks. That variant
+// stashes the raw buffer before parsing discards it.
+const jsonParsers = {
+  default:     express.json({ limit: "1mb" }),
+  resume:      express.json({ limit: "2mb" }),
+  resumeHtml:  express.json({ limit: "5mb" }),
+  razorpay:    express.json({
+    limit: "1mb",
+    verify: (verifyReq, _verifyRes, buf) => { verifyReq.rawBody = buf; },
+  }),
+};
 
-  const opts = { limit };
-  // The Razorpay webhook HMAC must be verified against the exact bytes
-  // Razorpay sent, not `JSON.stringify(req.body)` — re-serializing the
-  // already-parsed object can differ from the original payload (key order,
-  // whitespace, number formatting), causing genuine webhooks to fail
-  // signature checks. Stash the raw buffer here, before parsing discards it.
-  if (req.path === "/api/webhooks/razorpay") {
-    opts.verify = (verifyReq, _verifyRes, buf) => { verifyReq.rawBody = buf; };
-  }
-  express.json(opts)(req, _res, next);
+app.use((req, _res, next) => {
+  if (req.path === "/api/webhooks/razorpay")      return jsonParsers.razorpay(req, _res, next);
+  if (req.path === "/api/resume/render-html")     return jsonParsers.resumeHtml(req, _res, next);
+  if (req.path.startsWith("/api/resume"))         return jsonParsers.resume(req, _res, next);
+  return jsonParsers.default(req, _res, next);
 });
 app.use(express.urlencoded({ extended: true, limit: "1mb" }));
 
@@ -161,13 +180,38 @@ app.use(express.urlencoded({ extended: true, limit: "1mb" }));
 // bearer tokens never land in combined.log — applies to every route using
 // the "combined" format, not just /outputs, in case any future route adds a
 // similar query-string-credential pattern.
-morgan.token("url", (req) => {
-  if (!req.originalUrl.includes("token=")) return req.originalUrl;
-  const [pathPart, query] = req.originalUrl.split("?");
-  const params = new URLSearchParams(query);
-  if (params.has("token")) params.set("token", "REDACTED");
-  return `${pathPart}?${params.toString()}`;
-});
+// Query-string credentials must never reach a log file. Two params carry one:
+// `token` (a user JWT, for contexts that can't set an Authorization header)
+// and `dl` (a per-file download token). Both are redacted here rather than at
+// the call site, so this holds for every route using the "combined" format and
+// at any LOG_LEVEL — morgan's http output is below the default `info`
+// threshold today, but raising LOG_LEVEL to debug a production issue must not
+// silently start writing credentials to disk.
+const CREDENTIAL_PARAMS = ["token", "dl"];
+
+const redactCredentials = (urlish) => {
+  if (typeof urlish !== "string" || !urlish) return urlish;
+  const qIndex = urlish.indexOf("?");
+  if (qIndex === -1) return urlish;
+  const pathPart = urlish.slice(0, qIndex);
+  const params = new URLSearchParams(urlish.slice(qIndex + 1));
+  let touched = false;
+  for (const name of CREDENTIAL_PARAMS) {
+    if (params.has(name)) {
+      params.set(name, "REDACTED");
+      touched = true;
+    }
+  }
+  if (!touched) return urlish;
+  const qs = params.toString();
+  return qs ? `${pathPart}?${qs}` : pathPart;
+};
+
+morgan.token("url", (req) => redactCredentials(req.originalUrl));
+// A shared or mistyped link can put a tokenized URL in the Referer header too.
+morgan.token("referrer", (req) =>
+  redactCredentials(req.headers.referer || req.headers.referrer || "-"),
+);
 app.use(
   morgan("combined", {
     stream: { write: (msg) => logger.http(msg.trim()) },
@@ -179,20 +223,14 @@ app.use(
 app.use("/api/", globalRateLimiter);
 
 // ── Static Files (output downloads) ──────────────────────────────────────────
-// Files are UUID-named so guessing is hard, but require a valid JWT to
-// prevent unauthenticated access to other users' conversion outputs.
-const jwt = require("jsonwebtoken");
-app.use("/outputs", (req, res, next) => {
-  try {
-    const token = req.headers.authorization?.split(" ")[1]
-      || req.query.token;
-    if (!token) return res.status(401).json({ success: false, message: "Authentication required to download files." });
-    jwt.verify(token, process.env.JWT_SECRET);
-    next();
-  } catch {
-    return res.status(401).json({ success: false, message: "Invalid or expired token." });
-  }
-});
+// /outputs is not public: files are UUID-named, and a caller must present
+// either a per-file download token (minted at conversion time — this is what
+// lets a *guest* collect their own finished conversion without an account)
+// or a valid user JWT. Guests must never be forced to sign in just to
+// download a completed free conversion, so the token path is the primary one.
+// Path-traversal rejection, output-scoped authorization and generic refusals
+// live in the middleware so this stays a single wiring line.
+app.use("/outputs", downloadRateLimiter, outputAccess);
 app.use(
   "/outputs",
   express.static(path.join(__dirname, "..", "outputs"), {
@@ -217,6 +255,19 @@ app.use(
   }),
 );
 
+// Durable fallback, deliberately AFTER the static handler.
+//
+// This host's filesystem is ephemeral: images uploaded at runtime are gone on
+// the next deploy, which is why published portfolios lost their images while
+// the builder still showed them. The bytes are stored in Mongo, and this route
+// serves them when the disk copy is absent. Static stays in front so images
+// already on disk (including ones committed to the repo) keep being served
+// without a database round trip.
+// optionalAuth so an authenticated owner is recognised (which only affects
+// caching headers — see the controller for why reads are not hard-gated).
+app.get("/portfolio-media/:userId/:filename", optionalAuth, portfolioController.serveMedia);
+app.head("/portfolio-media/:userId/:filename", optionalAuth, portfolioController.serveMedia);
+
 // ── Health ────────────────────────────────────────────────────────────────────
 // Public: returns only a simple OK status. Internal details gated by header.
 app.get("/health", async (req, res) => {
@@ -235,6 +286,12 @@ app.get("/health", async (req, res) => {
       rssMb:       Math.round(mem.rss       / 1_048_576),
     };
     payload.queue = { available: false };
+
+    // Response-cache effectiveness (hits/misses/hitRate, and which tier served
+    // them). Internal-only, same gate as the rest of this block.
+    try {
+      payload.cache = require("./services/cache.service").stats();
+    } catch { /* cache service unavailable — not fatal for a health check */ }
 
     try {
       const queueService = require("./services/queue.service");
@@ -265,6 +322,7 @@ app.get("/health", async (req, res) => {
 app.get("/ping", (_req, res) => res.json({ pong: true, ts: Date.now() }));
 
 // ── API Routes ────────────────────────────────────────────────────────────────
+app.use("/api/guest",         guestRoutes);
 app.use("/api/auth", authRoutes);
 app.use("/api/convert", converterRoutes);
 app.use("/api/history", historyRoutes);

@@ -9,21 +9,23 @@ const ConversionHistory = require("../models/ConversionHistory");
 const { success, error } = require("../utils/response");
 const { deleteFile } = require("../utils/fileCleanup");
 const { SUBSCRIPTION_PLANS } = require("../config/constants");
+const { ensureDailyWindow } = require("../utils/usageWindow");
 const logger = require("../utils/logger");
+const { getPlanTier } = require("../utils/entitlement");
 
 // Persistent chat sessions (in-memory for now; use Redis in production)
 const chatSessions = new Map();
 
 const checkAiLimit = async (user) => {
   if (!user) return true; // anonymous — check based on IP elsewhere
-  const rawPlan = user.subscription?.plan || "free";
-  // Razorpay plans (monthly/yearly/lifetime) map to the "pro" feature tier
-  const planTier = ["monthly", "yearly", "lifetime"].includes(rawPlan)
-    ? "pro"
-    : (SUBSCRIPTION_PLANS[rawPlan] ? rawPlan : "free");
-  const limits = SUBSCRIPTION_PLANS[planTier];
+  // Roll the daily window over first. Without this the counter never reset,
+  // so "aiRequestsPerDay" was really a lifetime cap — see utils/usageWindow.js.
+  const usage = await ensureDailyWindow(User, user);
+  // Shared tier resolution — this read subscription.plan raw and ignored
+  // status, so a lapsed customer kept the Pro quota forever.
+  const limits = SUBSCRIPTION_PLANS[getPlanTier(user)];
   if (limits.aiRequestsPerDay === -1) return true; // unlimited
-  return (user.usage?.aiRequestsToday ?? 0) < limits.aiRequestsPerDay;
+  return (usage.aiRequestsToday ?? 0) < limits.aiRequestsPerDay;
 };
 
 const incrementAiUsage = async (userId) => {

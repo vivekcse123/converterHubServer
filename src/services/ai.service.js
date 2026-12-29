@@ -1,7 +1,7 @@
 "use strict";
 const fse = require("fs-extra");
 const path = require("path");
-const pdfParse = require("pdf-parse");
+const pdfParse = require("../utils/pdfText");
 const { v4: uuidv4 } = require("uuid");
 const { OUTPUT_DIR } = require("../config/constants");
 const logger = require("../utils/logger");

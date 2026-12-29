@@ -53,6 +53,16 @@ const getUsers = async (req, res, next) => {
     if (status === "suspended") filter.isSuspended = true;
     if (status === "inactive") filter.isActive = false;
 
+    // `status` above is ACCOUNT state (banned/suspended/inactive). Subscription
+    // state is a separate axis and had no filter at all, so the admin
+    // subscriptions view could not narrow to cancelled / past_due / expired
+    // without filtering a single page client-side and mis-reporting the count.
+    // Additive and optional — existing callers are unaffected.
+    const subStatus = req.query.subStatus;
+    if (subStatus && ["free", "active", "past_due", "cancelled", "expired"].includes(subStatus)) {
+      filter["subscription.status"] = subStatus;
+    }
+
     const [users, total] = await Promise.all([
       User.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
       User.countDocuments(filter),
@@ -243,6 +253,9 @@ const resetUserUsage = async (req, res, next) => {
       {
         "usage.conversionsToday": 0,
         "usage.aiRequestsToday": 0,
+        // atsScansToday was omitted here, so before the daily-window fix an
+        // exhausted ATS quota could not be cleared by any route at all.
+        "usage.atsScansToday": 0,
         "usage.lastUsageReset": new Date(),
       },
       { new: true },
