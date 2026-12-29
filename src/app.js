@@ -31,6 +31,7 @@ const shareRoutes        = require("./routes/share.routes");
 const publicRoutes       = require("./routes/public.routes");
 const resumeRoutes       = require("./routes/resume.routes");
 const portfolioRoutes    = require("./routes/portfolio.routes");
+const portfolioController = require("./controllers/portfolio.controller");
 const logger = require("./utils/logger");
 
 const app = express();
@@ -252,6 +253,16 @@ app.use(
     },
   }),
 );
+
+// Durable fallback, deliberately AFTER the static handler.
+//
+// This host's filesystem is ephemeral: images uploaded at runtime are gone on
+// the next deploy, which is why published portfolios lost their images while
+// the builder still showed them. The bytes are stored in Mongo, and this route
+// serves them when the disk copy is absent. Static stays in front so images
+// already on disk (including ones committed to the repo) keep being served
+// without a database round trip.
+app.get("/portfolio-media/:userId/:filename", portfolioController.serveMedia);
 
 // ── Health ────────────────────────────────────────────────────────────────────
 // Public: returns only a simple OK status. Internal details gated by header.

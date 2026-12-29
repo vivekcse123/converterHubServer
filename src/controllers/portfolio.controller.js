@@ -3,7 +3,9 @@ const path = require("path");
 const fse = require("fs-extra");
 const sharp = require("sharp");
 const { v4: uuidv4 } = require("uuid");
+const mongoose = require("mongoose");
 const Portfolio = require("../models/Portfolio");
+const PortfolioMedia = require("../models/PortfolioMedia");
 const PortfolioMessage = require("../models/PortfolioMessage");
 const User = require("../models/User");
 const { withDraft, withPublished, upgradeLegacyPortfolio, DEFAULT_THEME } = require("../utils/portfolioUpgrade");
@@ -135,15 +137,74 @@ const IMAGE_PROFILES = {
 };
 
 /** Resizes/re-encodes an uploaded image buffer and writes it to persistent storage. Returns its public URL. */
+/** Mongo refuses documents over 16MB; stay well clear with a 8MB ceiling. */
+const MAX_STORED_BYTES = 8 * 1024 * 1024;
+
+/**
+ * Resizes/re-encodes an uploaded image and stores it durably. Returns its
+ * public URL.
+ *
+ * Mongo is the authoritative store, because the application host has an
+ * ephemeral filesystem: anything written to `portfolio-media/` at runtime is
+ * gone on the next deploy, which is why uploaded images used to 404 on the
+ * published site while still rendering in the builder.
+ *
+ * The file is ALSO written to disk, but only as a cache. `express.static`
+ * serves it on the hot path, and the Mongo-backed route below answers when
+ * the disk copy is missing — which is the normal state after a deploy. A
+ * failed disk write is therefore not an error worth failing the upload for.
+ */
 async function storePortfolioImage(userId, buffer, kind) {
   const profile = IMAGE_PROFILES[kind] ? kind : "cover";
-  const userDir = path.join(PORTFOLIO_MEDIA_DIR, String(userId));
-  await fse.ensureDir(userDir);
   const filename = `${uuidv4()}.webp`;
-  const filePath = path.join(userDir, filename);
-  await IMAGE_PROFILES[profile](sharp(buffer)).webp({ quality: 82 }).toFile(filePath);
+
+  const encoded = await IMAGE_PROFILES[profile](sharp(buffer)).webp({ quality: 82 }).toBuffer();
+  if (encoded.length > MAX_STORED_BYTES) {
+    const err = new Error("That image is too large to store. Please use a smaller file.");
+    err.statusCode = 400;
+    throw err;
+  }
+
+  await PortfolioMedia.create({
+    userId, filename, contentType: "image/webp", size: encoded.length,
+    data: encoded, kind: profile,
+  });
+
+  try {
+    const userDir = path.join(PORTFOLIO_MEDIA_DIR, String(userId));
+    await fse.ensureDir(userDir);
+    await fse.writeFile(path.join(userDir, filename), encoded);
+  } catch (diskErr) {
+    logger.warn(`Portfolio image disk cache failed (serving from Mongo): ${diskErr.message}`);
+  }
+
   return `/portfolio-media/${userId}/${filename}`;
 }
+
+/**
+ * GET /portfolio-media/:userId/:filename — the fallback behind express.static.
+ *
+ * Public on purpose: these are images on a published personal website. Access
+ * is still scoped by the (userId, filename) pair, so one customer's UUID
+ * cannot address another's image, and the filename is validated to a bare
+ * basename so no path can escape.
+ */
+const serveMedia = async (req, res, next) => {
+  try {
+    const { userId, filename } = req.params;
+    if (!filename || filename !== path.basename(filename)) return res.status(400).end();
+    if (!mongoose.Types.ObjectId.isValid(userId)) return res.status(404).end();
+
+    const doc = await PortfolioMedia.findOne({ userId, filename }).lean();
+    if (!doc || !doc.data) return res.status(404).end();
+
+    res.setHeader("Content-Type", doc.contentType || "image/webp");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    // Content-addressed UUID filenames are never reused, so this is safe.
+    res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+    res.send(doc.data.buffer ? Buffer.from(doc.data.buffer) : doc.data);
+  } catch (err) { next(err); }
+};
 
 const IDENTITY_FIELDS = [
   "username", "isPublic", "displayName", "tagline", "about", "photoUrl",
@@ -297,6 +358,7 @@ const uploadImage = async (req, res, next) => {
     success(res, { url });
   } catch (err) {
     if (err.message && err.message.startsWith("Unsupported image type")) return error(res, err.message, 400);
+    if (err.statusCode === 400) return error(res, err.message, 400);
     next(err);
   }
 };
@@ -304,18 +366,32 @@ const uploadImage = async (req, res, next) => {
 // GET /api/portfolio/media  (list previously uploaded images for reuse)
 const listMedia = async (req, res, next) => {
   try {
-    const userDir = path.join(PORTFOLIO_MEDIA_DIR, String(req.user._id));
-    if (!(await fse.pathExists(userDir))) return success(res, { media: [] });
+    const userId = String(req.user._id);
+    const stored = await PortfolioMedia.find({ userId: req.user._id })
+      .select("filename size createdAt")
+      .sort({ createdAt: -1 })
+      .lean();
 
-    const filenames = await fse.readdir(userDir);
-    const media = await Promise.all(
-      filenames
-        .filter((f) => f.endsWith(".webp"))
-        .map(async (filename) => {
+    const media = stored.map((m) => ({
+      url: `/portfolio-media/${userId}/${m.filename}`,
+      filename: m.filename,
+      uploadedAt: m.createdAt,
+    }));
+
+    // Images uploaded before durable storage existed live only on disk. Union
+    // them in so a customer's older uploads do not vanish from the picker.
+    try {
+      const userDir = path.join(PORTFOLIO_MEDIA_DIR, userId);
+      if (await fse.pathExists(userDir)) {
+        const known = new Set(media.map((m) => m.filename));
+        for (const filename of await fse.readdir(userDir)) {
+          if (!filename.endsWith(".webp") || known.has(filename)) continue;
           const stat = await fse.stat(path.join(userDir, filename));
-          return { url: `/portfolio-media/${req.user._id}/${filename}`, filename, uploadedAt: stat.mtime };
-        })
-    );
+          media.push({ url: `/portfolio-media/${userId}/${filename}`, filename, uploadedAt: stat.mtime });
+        }
+      }
+    } catch { /* disk is a cache; its absence is normal after a deploy */ }
+
     media.sort((a, b) => new Date(b.uploadedAt) - new Date(a.uploadedAt));
     success(res, { media });
   } catch (err) { next(err); }
@@ -329,9 +405,16 @@ const deleteMedia = async (req, res, next) => {
     if (!filename || filename !== path.basename(filename)) {
       return error(res, "Invalid filename", 400);
     }
+
+    // Scoped to the caller: a filename alone can never reach another account's
+    // image, because the query is always (userId, filename).
+    const removed = await PortfolioMedia.deleteOne({ userId: req.user._id, filename });
+
     const filePath = path.join(PORTFOLIO_MEDIA_DIR, String(req.user._id), filename);
-    if (!(await fse.pathExists(filePath))) return error(res, "File not found", 404);
-    await fse.remove(filePath);
+    const onDisk = await fse.pathExists(filePath);
+    if (onDisk) await fse.remove(filePath);
+
+    if (!removed.deletedCount && !onDisk) return error(res, "File not found", 404);
     success(res, {}, "Image deleted");
   } catch (err) { next(err); }
 };
@@ -458,6 +541,7 @@ module.exports = {
   listMessages,
   getPublicPortfolio,
   submitContactMessage,
+  serveMedia,
   // Exported for tests/checkers.
   sanitizeTheme,
   sanitizeSections,
