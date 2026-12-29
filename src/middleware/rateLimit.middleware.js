@@ -120,6 +120,26 @@ const downloadRateLimiter = rateLimit(withStore("dl:", {
   },
 }));
 
+/**
+ * Portfolio contact-form limiter.
+ *
+ * This endpoint turns an anonymous POST into an email in a customer's inbox, so
+ * it is the most abusable public surface in the app. Ten an hour per IP is
+ * generous for a genuine enquirer (who sends one) while making it useless as a
+ * mail cannon. The controller additionally enforces a honeypot field and a
+ * minimum fill time.
+ */
+const portfolioContactLimiter = rateLimit(withStore("pfcontact:", {
+  windowMs: 60 * 60 * 1000, // 1 hour
+  max: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    message: "Too many messages sent from this device. Please try again later.",
+  },
+}));
+
 module.exports = {
   globalRateLimiter,
   authRateLimiter,
@@ -128,4 +148,5 @@ module.exports = {
   refreshRateLimiter,
   guestSessionLimiter,
   downloadRateLimiter,
+  portfolioContactLimiter,
 };

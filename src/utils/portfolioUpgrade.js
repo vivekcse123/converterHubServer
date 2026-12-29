@@ -9,14 +9,50 @@
  * save/publish).
  */
 
+// Must stay in step with the client's DEFAULT_THEME (portfolio.model.ts) and
+// with Professional Minimal's own defaults in portfolio-templates.data.ts.
+// A legacy document upgraded with a stale theme renders in a design its owner
+// never chose, which reads as the redesign having broken their site.
 const DEFAULT_THEME = {
-  templateId:  "minimal",
-  accentColor: "#4f46e5",
-  fontFamily:  "inter",
-  mode:        "dark",
-  layoutWidth: "wide",
-  radius:      "rounded",
+  templateId:     "minimal",
+  paletteId:      "ink",
+  accentColor:    "#2563eb",
+  secondaryColor: "#0ea5e9",
+  backgroundLight: "",
+  backgroundDark:  "",
+  fontFamily:     "inter",
+  headingFont:    "inter",
+  typeScale:      "default",
+  mode:           "light",
+  layoutWidth:    "wide",
+  radius:         "rounded",
+  buttonStyle:    "solid",
+  sectionSpacing: "default",
+  navStyle:       "minimal",
+  heroLayout:     "split",
+  footerStyle:    "minimal",
+  glassEffect:    false,
 };
+
+// v2 shipped eight templates; v3 ships five. A legacy doc may carry a retired
+// id, so it is mapped rather than left pointing at a component that no longer
+// exists (which would silently fall back to Professional Minimal).
+const LEGACY_TEMPLATE_MAP = {
+  aurora: "minimal", folio: "minimal",
+  classic: "executive", lumen: "executive",
+  noir: "devstudio", terminal: "devstudio",
+  studio: "creative", pulse: "freelance",
+};
+
+const LIVE_TEMPLATES = ["minimal", "creative", "executive", "devstudio", "freelance"];
+
+function resolveLegacyTheme(theme) {
+  if (!theme || !theme.templateId) return Object.assign({}, DEFAULT_THEME);
+  const id = LIVE_TEMPLATES.includes(theme.templateId)
+    ? theme.templateId
+    : (LEGACY_TEMPLATE_MAP[theme.templateId] || "minimal");
+  return Object.assign({}, DEFAULT_THEME, theme, { templateId: id });
+}
 
 /** Builds a default `sections` array from a legacy flat Portfolio document. */
 function buildSectionsFromLegacy(doc) {
@@ -45,7 +81,7 @@ function buildSectionsFromLegacy(doc) {
   if (Array.isArray(doc.skills) && doc.skills.length) {
     sections.push({
       id: "skills", type: "skills", enabled: true, order: order++,
-      config: { groups: [{ label: "Skills", items: doc.skills.map(s => ({ name: s.name, level: s.level })) }] },
+      config: { groups: [{ id: "grp-legacy", label: "Skills", items: doc.skills.map(s => ({ name: s.name, level: s.level })) }] },
     });
   }
 
@@ -63,7 +99,10 @@ function buildSectionsFromLegacy(doc) {
 
   sections.push({
     id: "contact", type: "contact", enabled: true, order: order++,
-    config: { showEmail: !!doc.email, showPhone: !!doc.phone, showSocial: true, ctaLabel: "Get in touch" },
+    config: {
+      showEmail: !!doc.email, showPhone: !!doc.phone, showLocation: !!doc.location,
+      showSocial: true, showForm: true, intro: "", whatsapp: "", ctaLabel: "Send message",
+    },
   });
 
   return sections;
@@ -85,8 +124,10 @@ function upgradeLegacyPortfolio(doc) {
     pinnedResumeId:  doc.pinnedResumeId,
     metaTitle:       doc.metaTitle,
     metaDescription: doc.metaDescription,
+    ogImageUrl:      doc.ogImageUrl,
+    noIndex:         !!doc.noIndex,
     sections:        buildSectionsFromLegacy(doc),
-    theme:           doc.theme && doc.theme.templateId ? doc.theme : DEFAULT_THEME,
+    theme:           resolveLegacyTheme(doc.theme),
   };
 }
 
@@ -104,4 +145,4 @@ function withPublished(doc) {
   return { ...doc, published: upgradeLegacyPortfolio(doc) };
 }
 
-module.exports = { upgradeLegacyPortfolio, buildSectionsFromLegacy, withDraft, withPublished, DEFAULT_THEME };
+module.exports = { upgradeLegacyPortfolio, buildSectionsFromLegacy, withDraft, withPublished, resolveLegacyTheme, DEFAULT_THEME };

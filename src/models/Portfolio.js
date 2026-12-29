@@ -1,8 +1,24 @@
 "use strict";
 const mongoose = require("mongoose");
 
+/**
+ * Section types the builder supports (v3).
+ *
+ * Exported so the controller can reject unknown types with a 400 instead of
+ * letting Mongoose throw a ValidationError that surfaces as a 500 — a client
+ * sending a type we don't know is a bad request, not a server fault.
+ */
+const SECTION_TYPES = [
+  "hero", "about", "skills", "experience", "education",
+  "projects", "services", "achievements", "certifications",
+  "testimonials", "resume", "blog", "contact", "social", "custom",
+];
+
 const portfolioSchema = new mongoose.Schema(
   {
+    // One portfolio per user. This unique index is the reason multi-portfolio
+    // support is NOT available: the data model has no room for a second
+    // document per account, and the subscription model prices one site.
     userId:   { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true, unique: true },
     username: { type: String, required: true, unique: true, trim: true, lowercase: true, maxlength: 50,
                 match: /^[a-z0-9_-]{3,50}$/ },
@@ -24,12 +40,16 @@ const portfolioSchema = new mongoose.Schema(
       twitter:   { type: String, trim: true, maxlength: 300 },
       website:   { type: String, trim: true, maxlength: 300 },
       youtube:   { type: String, trim: true, maxlength: 300 },
+      instagram: { type: String, trim: true, maxlength: 300 },
+      dribbble:  { type: String, trim: true, maxlength: 300 },
+      behance:   { type: String, trim: true, maxlength: 300 },
     },
 
-    // Skills
+    // ── Legacy flat fields (v1) ──────────────────────────────────────────────
+    // Retained, not removed: `portfolioUpgrade.js` reads them to build a
+    // sections snapshot for accounts that have not saved since v2. Dropping
+    // them would silently empty those portfolios.
     skills: [{ name: { type: String, trim: true }, level: { type: String, enum: ["beginner","intermediate","advanced","expert"], default: "intermediate" } }],
-
-    // Projects
     projects: [
       {
         title:       { type: String, trim: true, maxlength: 200 },
@@ -48,6 +68,8 @@ const portfolioSchema = new mongoose.Schema(
     // SEO
     metaTitle:       { type: String, trim: true, maxlength: 100 },
     metaDescription: { type: String, trim: true, maxlength: 300 },
+    ogImageUrl:      { type: String, trim: true, maxlength: 500 },
+    noIndex:         { type: Boolean, default: false },
 
     views: { type: Number, default: 0 },
 
@@ -57,37 +79,35 @@ const portfolioSchema = new mongoose.Schema(
     hiddenReason: String,
     deletedAt:    { type: Date, default: null, index: true }, // soft delete
 
-    // ── Section-based builder (v2) ──────────────────────────────────────────
+    // ── Section-based builder ───────────────────────────────────────────────
     // Ordered, typed sections. `config` is intentionally untyped (Mixed) so new
-    // section types/fields can be added later without a schema migration.
+    // section fields can be added without a schema migration.
     sections: [
       {
         _id:     false,
         id:      { type: String, required: true },
-        type:    { type: String, required: true, enum: ["hero", "about", "skills", "experience", "projects", "education", "testimonials", "contact"] },
+        type:    { type: String, required: true, enum: SECTION_TYPES },
         enabled: { type: Boolean, default: true },
-        // Redundant with array position (the frontend doesn't send this) — stamped
-        // server-side in the controller from array index before every save.
+        // Redundant with array position (the frontend doesn't send this) —
+        // stamped server-side from array index before every save.
         order:   { type: Number, default: 0 },
         config:  { type: mongoose.Schema.Types.Mixed, default: {} },
-        // Per-block visual overrides (padding, radius, shadow, alignment, animation, etc.)
-        // set from the property panel. Untyped for the same reason as `config`.
         style:   { type: mongoose.Schema.Types.Mixed, default: {} },
       },
     ],
 
-    theme: {
-      templateId:  { type: String, default: "minimal" },
-      accentColor: { type: String, default: "#4f46e5" },
-      fontFamily:  { type: String, enum: ["inter", "poppins", "georgia", "jetbrains-mono"], default: "inter" },
-      mode:        { type: String, enum: ["light", "dark"], default: "dark" },
-      layoutWidth: { type: String, enum: ["narrow", "wide"], default: "wide" },
-      radius:      { type: String, enum: ["sharp", "rounded", "pill"], default: "rounded" },
-      glassEffect: { type: Boolean, default: false },
-    },
+    // Theme is Mixed rather than an enumerated sub-schema.
+    //
+    // v2 enumerated every value, which meant adding an appearance control (a
+    // new button style, a new nav variant) required a schema change, and any
+    // client sending a value the enum predated failed the whole save with a
+    // ValidationError. The controller sanitises theme against an allow-list on
+    // write instead, which coerces unknown values to a sane default rather than
+    // rejecting the document.
+    theme: { type: mongoose.Schema.Types.Mixed, default: {} },
 
-    // draft vs published: owner always edits `draft`; the public page always
-    // reads `published`. Publishing is a one-way copy from draft -> published.
+    // draft vs published: the owner always edits `draft`; the public page
+    // always reads `published`. Publishing is a one-way copy draft -> published.
     status:      { type: String, enum: ["draft", "published"], default: "draft" },
     draft:       { type: mongoose.Schema.Types.Mixed },
     published:   { type: mongoose.Schema.Types.Mixed },
@@ -98,4 +118,7 @@ const portfolioSchema = new mongoose.Schema(
 
 // username and userId already indexed via unique:true in field definitions above
 
-module.exports = mongoose.model("Portfolio", portfolioSchema);
+const Portfolio = mongoose.model("Portfolio", portfolioSchema);
+
+module.exports = Portfolio;
+module.exports.SECTION_TYPES = SECTION_TYPES;

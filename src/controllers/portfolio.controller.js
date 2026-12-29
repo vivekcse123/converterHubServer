@@ -4,10 +4,128 @@ const fse = require("fs-extra");
 const sharp = require("sharp");
 const { v4: uuidv4 } = require("uuid");
 const Portfolio = require("../models/Portfolio");
+const PortfolioMessage = require("../models/PortfolioMessage");
+const User = require("../models/User");
 const { withDraft, withPublished, upgradeLegacyPortfolio, DEFAULT_THEME } = require("../utils/portfolioUpgrade");
 const { success, error } = require("../utils/response");
 const { PORTFOLIO_MEDIA_DIR } = require("../config/constants");
 const { handlePortfolioImageUpload } = require("../config/portfolioMulter");
+const { resolveIsPro } = require("../utils/entitlement");
+const { sendPortfolioEnquiryEmail } = require("../services/email.service");
+const logger = require("../utils/logger");
+
+const SECTION_TYPES = Portfolio.SECTION_TYPES;
+
+// ── Template entitlement ────────────────────────────────────────────────────
+//
+// Two templates are free to build and publish on; three require Pro. This is
+// the authoritative check — the client's `canUseTemplate` is a UI affordance,
+// not a boundary.
+const FREE_TEMPLATES = ["minimal", "creative"];
+const PREMIUM_TEMPLATES = ["executive", "devstudio", "freelance"];
+const ALL_TEMPLATES = FREE_TEMPLATES.concat(PREMIUM_TEMPLATES);
+
+// v2 shipped eight templates; v3 ships five. Retired ids resolve to their
+// closest survivor so existing portfolios keep rendering instead of falling
+// back to an unrelated design.
+const LEGACY_TEMPLATE_MAP = {
+  aurora: "minimal", folio: "minimal",
+  classic: "executive", lumen: "executive",
+  noir: "devstudio", terminal: "devstudio",
+  studio: "creative", pulse: "freelance",
+};
+
+function resolveTemplateId(id) {
+  if (!id) return "minimal";
+  if (ALL_TEMPLATES.includes(id)) return id;
+  return LEGACY_TEMPLATE_MAP[id] || "minimal";
+}
+
+// ── Theme sanitisation ──────────────────────────────────────────────────────
+//
+// `theme` is Mixed in the schema, so validation lives here. Values are coerced
+// to a known default rather than rejected: a client sending an appearance value
+// this build predates should not fail the customer's entire save.
+const THEME_ENUMS = {
+  paletteId:      null, // free-form id, length-capped below
+  fontFamily:     ["inter", "poppins", "georgia", "jetbrains-mono"],
+  headingFont:    ["inter", "poppins", "georgia", "jetbrains-mono"],
+  typeScale:      ["compact", "default", "large"],
+  mode:           ["light", "dark"],
+  layoutWidth:    ["narrow", "wide"],
+  radius:         ["sharp", "rounded", "pill"],
+  buttonStyle:    ["solid", "outline", "soft"],
+  sectionSpacing: ["compact", "default", "roomy"],
+  navStyle:       ["minimal", "solid", "centered", "hidden"],
+  heroLayout:     ["split", "centered", "stacked"],
+  footerStyle:    ["minimal", "detailed", "cta"],
+};
+
+const HEX_RE = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
+
+function sanitizeColor(value, fallback) {
+  return typeof value === "string" && HEX_RE.test(value.trim()) ? value.trim() : fallback;
+}
+
+function sanitizeTheme(raw) {
+  const input = raw && typeof raw === "object" ? raw : {};
+  const out = {
+    templateId:  resolveTemplateId(input.templateId),
+    paletteId:   typeof input.paletteId === "string" ? input.paletteId.slice(0, 40) : "custom",
+    accentColor: sanitizeColor(input.accentColor, "#2563eb"),
+    glassEffect: !!input.glassEffect,
+  };
+
+  // Optional colours: an empty string is meaningful (it means "use the
+  // template default"), so it is preserved rather than coerced to a hex.
+  out.secondaryColor = input.secondaryColor === "" ? "" : sanitizeColor(input.secondaryColor, "");
+
+  // Backgrounds are stored per appearance mode. A single mode-independent
+  // background was the cause of dark-template-in-light-mode rendering as
+  // black text on a black page, so both slots travel separately and the
+  // retired key is migrated rather than kept.
+  out.backgroundLight = input.backgroundLight === "" ? "" : sanitizeColor(input.backgroundLight, "");
+  out.backgroundDark  = input.backgroundDark === "" ? "" : sanitizeColor(input.backgroundDark, "");
+  if (!out.backgroundLight && !out.backgroundDark && input.backgroundColor) {
+    const migrated = sanitizeColor(input.backgroundColor, "");
+    // `out.mode` is not assigned until the enum loop below, so read the input
+    // directly — reading `out.mode` here would always be undefined and send
+    // every migrated background to the light slot.
+    if (input.mode === "dark") out.backgroundDark = migrated;
+    else out.backgroundLight = migrated;
+  }
+
+  for (const [key, allowed] of Object.entries(THEME_ENUMS)) {
+    if (!allowed) continue;
+    out[key] = allowed.includes(input[key]) ? input[key] : allowed[0];
+  }
+
+  // `mode` and `typeScale` default to the middle/light option rather than the
+  // first alphabetically-listed one, which is what the ramps are designed for.
+  if (!THEME_ENUMS.typeScale.includes(input.typeScale)) out.typeScale = "default";
+  if (!THEME_ENUMS.sectionSpacing.includes(input.sectionSpacing)) out.sectionSpacing = "default";
+
+  return out;
+}
+
+// ── Section sanitisation ────────────────────────────────────────────────────
+
+const MAX_SECTIONS = 40;
+
+function sanitizeSections(raw) {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((s) => s && typeof s.id === "string" && SECTION_TYPES.includes(s.type))
+    .slice(0, MAX_SECTIONS)
+    .map((s, i) => ({
+      id: String(s.id).slice(0, 80),
+      type: s.type,
+      enabled: s.enabled !== false,
+      order: i,
+      config: s.config && typeof s.config === "object" ? s.config : {},
+      style: s.style && typeof s.style === "object" ? s.style : {},
+    }));
+}
 
 // Resize/re-encode profiles. "avatar" cover-crops to a square for hero/profile
 // photos; "cover" fits within a max edge for project/testimonial imagery.
@@ -29,7 +147,8 @@ async function storePortfolioImage(userId, buffer, kind) {
 
 const IDENTITY_FIELDS = [
   "username", "isPublic", "displayName", "tagline", "about", "photoUrl",
-  "location", "email", "phone", "social", "pinnedResumeId", "metaTitle", "metaDescription",
+  "location", "email", "phone", "social", "pinnedResumeId",
+  "metaTitle", "metaDescription", "ogImageUrl", "noIndex",
 ];
 
 function pickIdentity(body) {
@@ -37,15 +156,40 @@ function pickIdentity(body) {
   for (const key of IDENTITY_FIELDS) {
     if (body[key] !== undefined) out[key] = body[key];
   }
+  if (out.noIndex !== undefined) out.noIndex = !!out.noIndex;
   return out;
+}
+
+/**
+ * Whether the draft differs from what is currently published.
+ *
+ * Compared on the serialised snapshots because both are Mixed blobs with no
+ * stable key order guarantee from Mongo — a deep compare of the JSON is cheaper
+ * to maintain than a field-by-field diff, and only has to answer "is there
+ * anything to publish".
+ */
+function computeUnpublishedChanges(doc) {
+  if (!doc || doc.status !== "published") return false;
+  if (!doc.published) return true;
+  try {
+    return JSON.stringify(doc.draft || {}) !== JSON.stringify(doc.published || {});
+  } catch {
+    return true;
+  }
+}
+
+/** Adds derived, non-persisted fields the client needs. */
+function decorate(doc) {
+  if (!doc) return doc;
+  return Object.assign({}, doc, { hasUnpublishedChanges: computeUnpublishedChanges(doc) });
 }
 
 // GET /api/portfolio  (own — always reflects the draft being edited)
 const getOwnPortfolio = async (req, res, next) => {
   try {
-    const doc = await Portfolio.findOne({ userId: req.user._id }).lean();
+    const doc = await Portfolio.findOne({ userId: req.user._id, deletedAt: null }).lean();
     if (!doc) return success(res, { portfolio: null });
-    success(res, { portfolio: withDraft(doc) });
+    success(res, { portfolio: decorate(withDraft(doc)) });
   } catch (err) { next(err); }
 };
 
@@ -53,23 +197,45 @@ const getOwnPortfolio = async (req, res, next) => {
 const saveDraft = async (req, res, next) => {
   try {
     const { username, sections, theme } = req.body;
+
     if (username) {
       const existing = await Portfolio.findOne({ username, userId: { $ne: req.user._id } });
       if (existing) return error(res, "Username already taken", 409);
     }
 
-    const identity = pickIdentity(req.body);
-    const normalizedSections = (Array.isArray(sections) ? sections : []).map((s, i) => ({ ...s, order: i }));
-    const normalizedTheme = theme && theme.templateId ? theme : DEFAULT_THEME;
-    const draftSnapshot = { ...identity, sections: normalizedSections, theme: normalizedTheme };
+    const current = await Portfolio.findOne({ userId: req.user._id }).lean();
+    const nextTheme = sanitizeTheme(theme);
+    const currentTemplate = resolveTemplateId(current && current.theme && current.theme.templateId);
 
-    const update = {
-      ...identity,
+    // Premium templates require Pro — but only to SWITCH TO one. A customer
+    // whose subscription lapsed while already on a premium template keeps
+    // saving normally; locking them out of their own content would risk losing
+    // work over a billing state, which is a disproportionate response.
+    if (
+      PREMIUM_TEMPLATES.includes(nextTheme.templateId) &&
+      nextTheme.templateId !== currentTemplate &&
+      !resolveIsPro(req.user)
+    ) {
+      return error(
+        res,
+        "That template is part of Pro. Professional Minimal and Creative Portfolio are free to use and publish.",
+        403
+      );
+    }
+
+    const identity = pickIdentity(req.body);
+    const normalizedSections = sanitizeSections(sections);
+    const draftSnapshot = Object.assign({}, identity, {
       sections: normalizedSections,
-      theme: normalizedTheme,
+      theme: nextTheme,
+    });
+
+    const update = Object.assign({}, identity, {
+      sections: normalizedSections,
+      theme: nextTheme,
       draft: draftSnapshot,
       userId: req.user._id,
-    };
+    });
 
     const portfolio = await Portfolio.findOneAndUpdate(
       { userId: req.user._id },
@@ -77,8 +243,12 @@ const saveDraft = async (req, res, next) => {
       { new: true, upsert: true, runValidators: true }
     ).lean();
 
-    success(res, { portfolio: withDraft(portfolio) });
-  } catch (err) { next(err); }
+    success(res, { portfolio: decorate(withDraft(portfolio)) });
+  } catch (err) {
+    if (err && err.code === 11000) return error(res, "Username already taken", 409);
+    if (err && err.name === "ValidationError") return error(res, err.message, 400);
+    next(err);
+  }
 };
 
 // POST /api/portfolio/publish  (copy draft -> published)
@@ -86,6 +256,7 @@ const publish = async (req, res, next) => {
   try {
     const doc = await Portfolio.findOne({ userId: req.user._id });
     if (!doc) return error(res, "Save a draft before publishing", 404);
+    if (!doc.username) return error(res, "Claim a portfolio URL before publishing", 400);
 
     const draftSnapshot = doc.draft && Object.keys(doc.draft).length > 0
       ? doc.draft
@@ -94,9 +265,13 @@ const publish = async (req, res, next) => {
     doc.published   = draftSnapshot;
     doc.status      = "published";
     doc.publishedAt = new Date();
+    // Publishing after an unpublish has to put the page back online. Without
+    // this, "Publish" appeared to succeed while `isPublic:false` kept the
+    // public route returning 404.
+    doc.isPublic    = true;
     await doc.save();
 
-    success(res, { portfolio: withDraft(doc.toObject()) });
+    success(res, { portfolio: decorate(withDraft(doc.toObject())) });
   } catch (err) { next(err); }
 };
 
@@ -109,7 +284,7 @@ const unpublish = async (req, res, next) => {
       { new: true }
     ).lean();
     if (!doc) return error(res, "Portfolio not found", 404);
-    success(res, { portfolio: withDraft(doc) });
+    success(res, { portfolio: decorate(withDraft(doc)) });
   } catch (err) { next(err); }
 };
 
@@ -126,7 +301,7 @@ const uploadImage = async (req, res, next) => {
   }
 };
 
-// GET /api/portfolio/media  (list previously uploaded images for reuse in the media panel)
+// GET /api/portfolio/media  (list previously uploaded images for reuse)
 const listMedia = async (req, res, next) => {
   try {
     const userDir = path.join(PORTFOLIO_MEDIA_DIR, String(req.user._id));
@@ -161,11 +336,25 @@ const deleteMedia = async (req, res, next) => {
   } catch (err) { next(err); }
 };
 
-// GET /api/portfolio/check-username/:username  (public availability check)
+// GET /api/portfolio/check-username/:username
 const checkUsername = async (req, res, next) => {
   try {
     const taken = !!(await Portfolio.findOne({ username: req.params.username }));
     success(res, { username: req.params.username, available: !taken });
+  } catch (err) { next(err); }
+};
+
+// GET /api/portfolio/messages  (owner's enquiry inbox)
+const listMessages = async (req, res, next) => {
+  try {
+    const limit = Math.min(parseInt(req.query.limit, 10) || 50, 100);
+    const messages = await PortfolioMessage
+      .find({ userId: req.user._id, deletedAt: null })
+      .sort({ createdAt: -1 })
+      .limit(limit)
+      .select("-ip -userAgent")
+      .lean();
+    success(res, { messages });
   } catch (err) { next(err); }
 };
 
@@ -181,4 +370,98 @@ const getPublicPortfolio = async (req, res, next) => {
   } catch (err) { next(err); }
 };
 
-module.exports = { getOwnPortfolio, saveDraft, publish, unpublish, uploadImage, listMedia, deleteMedia, checkUsername, getPublicPortfolio };
+// ── Contact form ────────────────────────────────────────────────────────────
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+/** Fastest a human plausibly fills and submits the form. Bots post instantly. */
+const MIN_FILL_MS = 1500;
+
+const str = (value, max) => (typeof value === "string" ? value.trim().slice(0, max) : "");
+
+// POST /api/public/portfolio/:username/contact
+const submitContactMessage = async (req, res, next) => {
+  try {
+    // Honeypot: a field no human sees. Answered with a 200 rather than an
+    // error, so a bot gets no signal that it was detected — while nothing is
+    // stored or sent.
+    if (str(req.body.website, 200)) {
+      return success(res, {}, "Message sent");
+    }
+
+    const elapsed = Number(req.body.elapsedMs);
+    if (!Number.isFinite(elapsed) || elapsed < MIN_FILL_MS) {
+      return error(res, "That was too quick — please try again.", 400);
+    }
+
+    const name = str(req.body.name, 100);
+    const email = str(req.body.email, 200);
+    const subject = str(req.body.subject, 150);
+    const message = str(req.body.message, 4000);
+
+    if (!name) return error(res, "Please add your name.", 400);
+    if (!EMAIL_RE.test(email)) return error(res, "Please add a valid email address.", 400);
+    if (message.length < 10) return error(res, "Please write a message of at least 10 characters.", 400);
+
+    // Only a live portfolio accepts enquiries. An unpublished or hidden one
+    // must not act as an open relay to its owner's inbox.
+    const portfolio = await Portfolio.findOne({
+      username: String(req.params.username || "").toLowerCase(),
+      isPublic: true,
+      isHidden: { $ne: true },
+      deletedAt: null,
+      status: "published",
+    }).lean();
+    if (!portfolio) return error(res, "Portfolio not found", 404);
+
+    const stored = await PortfolioMessage.create({
+      userId: portfolio.userId,
+      portfolioId: portfolio._id,
+      username: portfolio.username,
+      name, email, subject, message,
+      ip: req.ip,
+      userAgent: str(req.get("user-agent"), 300),
+    });
+
+    // Delivery is best-effort and must not fail the request: the message is
+    // already persisted, so a dead SMTP config costs the owner a notification,
+    // not the enquiry itself.
+    try {
+      const owner = await User.findById(portfolio.userId).select("email name").lean();
+      const to = (portfolio.published && portfolio.published.email) || portfolio.email || (owner && owner.email);
+      if (to) {
+        await sendPortfolioEnquiryEmail({
+          to,
+          ownerName: (portfolio.published && portfolio.published.displayName) || portfolio.displayName || (owner && owner.name) || "there",
+          username: portfolio.username,
+          from: { name, email },
+          subject,
+          message,
+        });
+      }
+    } catch (mailErr) {
+      logger.error(`Portfolio enquiry email failed for ${portfolio.username}: ${mailErr.message}`);
+    }
+
+    success(res, { id: stored._id }, "Message sent");
+  } catch (err) { next(err); }
+};
+
+module.exports = {
+  getOwnPortfolio,
+  saveDraft,
+  publish,
+  unpublish,
+  uploadImage,
+  listMedia,
+  deleteMedia,
+  checkUsername,
+  listMessages,
+  getPublicPortfolio,
+  submitContactMessage,
+  // Exported for tests/checkers.
+  sanitizeTheme,
+  sanitizeSections,
+  resolveTemplateId,
+  FREE_TEMPLATES,
+  PREMIUM_TEMPLATES,
+};

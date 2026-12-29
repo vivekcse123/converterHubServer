@@ -143,21 +143,31 @@ app.use((req, res, next) => {
 app.use(compression({ level: 6, threshold: 512 }));
 // Resume JSON bodies can be large (embedded base64 images); other API routes
 // do not need more than 1 MB. Keep the global limit low and override per-route.
-app.use((req, _res, next) => {
-  let limit = "1mb";
-  if (req.path === "/api/resume/render-html") limit = "5mb";
-  else if (req.path.startsWith("/api/resume")) limit = "2mb";
+// The parsers are built once at startup rather than per request. Calling
+// express.json() inside the handler re-created a parser (and re-compiled its
+// options) on every single request; there are only four distinct variants, so
+// they are prepared up front and selected per path.
+//
+// The Razorpay webhook HMAC must be verified against the exact bytes Razorpay
+// sent, not `JSON.stringify(req.body)` — re-serializing the already-parsed
+// object can differ from the original payload (key order, whitespace, number
+// formatting), causing genuine webhooks to fail signature checks. That variant
+// stashes the raw buffer before parsing discards it.
+const jsonParsers = {
+  default:     express.json({ limit: "1mb" }),
+  resume:      express.json({ limit: "2mb" }),
+  resumeHtml:  express.json({ limit: "5mb" }),
+  razorpay:    express.json({
+    limit: "1mb",
+    verify: (verifyReq, _verifyRes, buf) => { verifyReq.rawBody = buf; },
+  }),
+};
 
-  const opts = { limit };
-  // The Razorpay webhook HMAC must be verified against the exact bytes
-  // Razorpay sent, not `JSON.stringify(req.body)` — re-serializing the
-  // already-parsed object can differ from the original payload (key order,
-  // whitespace, number formatting), causing genuine webhooks to fail
-  // signature checks. Stash the raw buffer here, before parsing discards it.
-  if (req.path === "/api/webhooks/razorpay") {
-    opts.verify = (verifyReq, _verifyRes, buf) => { verifyReq.rawBody = buf; };
-  }
-  express.json(opts)(req, _res, next);
+app.use((req, _res, next) => {
+  if (req.path === "/api/webhooks/razorpay")      return jsonParsers.razorpay(req, _res, next);
+  if (req.path === "/api/resume/render-html")     return jsonParsers.resumeHtml(req, _res, next);
+  if (req.path.startsWith("/api/resume"))         return jsonParsers.resume(req, _res, next);
+  return jsonParsers.default(req, _res, next);
 });
 app.use(express.urlencoded({ extended: true, limit: "1mb" }));
 
@@ -261,6 +271,12 @@ app.get("/health", async (req, res) => {
       rssMb:       Math.round(mem.rss       / 1_048_576),
     };
     payload.queue = { available: false };
+
+    // Response-cache effectiveness (hits/misses/hitRate, and which tier served
+    // them). Internal-only, same gate as the rest of this block.
+    try {
+      payload.cache = require("./services/cache.service").stats();
+    } catch { /* cache service unavailable — not fatal for a health check */ }
 
     try {
       const queueService = require("./services/queue.service");

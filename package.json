@@ -7,7 +7,7 @@
     "start": "node server.js",
     "dev": "nodemon server.js --ignore uploads/ --ignore outputs/",
     "worker": "node src/workers/conversion.worker.js",
-    "test": "node scripts/check-entitlement.js && node scripts/check-premium-parity.js && node scripts/check-pricing.js",
+    "test": "node scripts/check-entitlement.js && node scripts/check-premium-parity.js && node scripts/check-pricing.js && node scripts/check-cache.js",
     "render-build": "apt-get install -y libcairo2-dev libpango1.0-dev libjpeg-dev libgif-dev librsvg2-dev libatk1.0-dev libatk-bridge2.0-dev libxcomposite-dev libxdamage-dev libxrandr-dev libgbm-dev libpango-1.0-0 libcairo2 libasound2 libnss3 libnspr4 libxss1 libxtst6 libx11-xcb1 libxcursor1 libxfixes3 libxi6 fonts-liberation && npm install",
     "test:jest": "jest --coverage --forceExit --passWithNoTests",
     "test:webhook": "MONGODB_URI=${MONGODB_URI:-mongodb://localhost:27017/converterhub_seedtest} node scripts/check-webhook-lifecycle.js"

@@ -280,4 +280,51 @@ const sendExpiryReminderEmail = async (user, daysLeft) => {
   }
 };
 
-module.exports = { sendWelcomeEmail, sendPasswordResetEmail, sendExpiryReminderEmail };
+/** Strips CR/LF so a crafted display name cannot inject extra mail headers. */
+const headerSafe = (value) => String(value == null ? "" : value).replace(/[\r\n]+/g, " ").trim().slice(0, 200);
+
+/**
+ * Forward a portfolio contact-form enquiry to the portfolio's owner.
+ *
+ * Unlike the other senders here this one rethrows, because the caller stores
+ * the message first and wants to log a failed notification distinctly from a
+ * failed submission. The enquirer's address goes in `replyTo`, never in `from`:
+ * sending as an unverified third-party address is what gets a domain marked as
+ * spam, and the owner can still just hit reply.
+ */
+const sendPortfolioEnquiryEmail = async ({ to, ownerName, username, from, subject, message }) => {
+  const transporter = getTransporter();
+  if (!transporter) return;
+
+  const safeSubject = subject || "New portfolio enquiry";
+  const siteUrl = process.env.SITE_URL || "https://www.apnaconverter.com";
+
+  await transporter.sendMail({
+    from: FROM(),
+    to,
+    replyTo: `${headerSafe(from.name)} <${headerSafe(from.email)}>`,
+    subject: `New enquiry from your portfolio: ${safeSubject}`,
+    html: `
+      <div style="font-family:system-ui,-apple-system,'Segoe UI',sans-serif;max-width:560px;margin:0 auto;color:#0f172a">
+        <p style="font-size:14px;color:#475569">Hi ${escapeHtml(ownerName)},</p>
+        <p style="font-size:14px;color:#475569">
+          Someone got in touch through your portfolio at
+          <a href="${siteUrl}/p/${encodeURIComponent(username)}" style="color:#2563eb">/p/${escapeHtml(username)}</a>.
+        </p>
+        <div style="margin:20px 0;padding:16px;border:1px solid #e2e8f0;border-radius:12px;background:#f8fafc">
+          <p style="margin:0 0 6px;font-size:13px"><strong>From:</strong> ${escapeHtml(from.name)} &lt;${escapeHtml(from.email)}&gt;</p>
+          ${subject ? `<p style="margin:0 0 6px;font-size:13px"><strong>Subject:</strong> ${escapeHtml(subject)}</p>` : ""}
+          <p style="margin:12px 0 0;font-size:14px;line-height:1.6;white-space:pre-wrap">${escapeHtml(message)}</p>
+        </div>
+        <p style="font-size:13px;color:#64748b">Just hit reply to respond directly.</p>
+      </div>`,
+  });
+  logger.info(`Portfolio enquiry forwarded to ${to} (/p/${username})`);
+};
+
+module.exports = {
+  sendWelcomeEmail,
+  sendPasswordResetEmail,
+  sendExpiryReminderEmail,
+  sendPortfolioEnquiryEmail,
+};

@@ -433,29 +433,43 @@ const renderHtml = async (req, res, next) => {
   // Only accept a background built from the CSS functions a template strip
   // uses. Anything else — notably url() — is dropped rather than echoed into
   // the export document, so a crafted request can't make the renderer fetch.
-  const safeBg = (() => {
-    if (!pageBackground || typeof pageBackground !== "object") return "";
+  const strip = (() => {
+    if (!pageBackground || typeof pageBackground !== "object") return null;
     const { image, size, position } = pageBackground;
-    if (typeof image !== "string" || !/^(linear|radial|repeating-linear|repeating-radial)-gradient\(/.test(image.trim())) return "";
-    if (/url\s*\(|@import|expression\s*\(/i.test(image)) return "";
+    if (typeof image !== "string" || !/^(linear|radial|repeating-linear|repeating-radial)-gradient\(/.test(image.trim())) return null;
+    if (/url\s*\(|@import|expression\s*\(/i.test(image)) return null;
     const plain = v => (typeof v === "string" && /^[a-z0-9%.,\s_-]*$/i.test(v) ? v : "");
-    // The strip goes on html so it propagates to the page canvas. Two details
-    // are load-bearing, both established by testing Chromium's print output:
-    //   - body must be transparent, or its opaque white covers the canvas;
-    //   - repeat must be repeat-y. With no-repeat Chromium paints the strip on
-    //     page 1 only; `background-attachment: fixed` does not repeat per page
-    //     either. Since the height is 100% of the page box, repeat-y tiles
-    //     exactly one page-height per page, so the seams land on page breaks.
-    return `
+    return { image, size: plain(size) || "auto", position: plain(position) || "0% 0%" };
+  })();
+
+  // Where the strip is painted.
+  //
+  // Preferred: leave it on `.resume-page` itself, where the template put it.
+  // The element fragments across pages, so Chromium repaints its background on
+  // every fragment, and the second rendering pass further down stretches that
+  // element to span whole pages — so the panel covers the printable box of
+  // every page including the last, which is what the preview shows and what
+  // the canvas copy never managed (measured on a 3-page sidebar-right export:
+  // page 1 full, page 2 blank, page 3 painted from 67mm down, because Chromium
+  // does not tile a root background that is taller than one page across the
+  // pages it spans).
+  //
+  // Fallback: a template whose `.resume-page` keeps a horizontal page margin
+  // (left-stripe reserves `calc(16mm + 9pt)` on the left) renders that element
+  // narrower than the sheet here, so its own background would be pulled inward
+  // by that margin — a left-edge accent bar would land on the first character
+  // of every line. Those keep the old canvas copy, which is positioned against
+  // <html> and so still reaches the paper edge horizontally.
+  const stripOnCanvas = !!strip && (marginLeftMm > 0 || marginRightMm > 0);
+  const safeBg = stripOnCanvas ? `
     html {
       background-color: #ffffff;
-      background-image: ${image};
-      background-size: ${plain(size) || "auto"};
-      background-position: ${plain(position) || "0% 0%"};
+      background-image: ${strip.image};
+      background-size: ${strip.size};
+      background-position: ${strip.position};
       background-repeat: repeat-y;
     }
-    body { background: transparent !important; }`;
-  })();
+    body { background: transparent !important; }` : "";
 
   const fullHtml = `<!DOCTYPE html>
 <html>
@@ -647,7 +661,7 @@ const renderHtml = async (req, res, next) => {
         // margin the two coincide and this is a no-op.
         if (stripMovedToCanvas) el.style.setProperty("background-image", "none", "important");
       });
-    }, !!safeBg, marginLeftMm, marginRightMm);
+    }, stripOnCanvas, marginLeftMm, marginRightMm);
 
     // ── Trailing blank-page trim ─────────────────────────────────────────────
     // Templates end with whitespace below their last line: a section's
@@ -734,6 +748,49 @@ const renderHtml = async (req, res, next) => {
       printBackground: true,
       margin:          pdfMargin,
     };
+
+    // ── Carry the panel through the page margins ─────────────────────────────
+    // Chromium clips everything the page itself paints — element backgrounds,
+    // the root/canvas background, even `position: fixed` layers — to the page's
+    // content box. Measured: with a 14mm vertical margin nothing lands in the
+    // top or bottom 14mm of any page, whether that margin comes from
+    // page.pdf({margin}) or from `@page { margin }`. So a full-bleed panel
+    // cannot reach the paper edge from inside the document at all, and the
+    // panel stopped 14mm short of the bottom of every page.
+    //
+    // Puppeteer's header/footer templates are the one thing that draws in the
+    // margin, so the panel is repeated there as a band. Two details are
+    // load-bearing, both measured against this Chromium:
+    //   - `height: 100%` resolves against the margin box, so the band is exactly
+    //     as tall as the margin — and collapses to nothing on a page whose
+    //     margin is zero. That is what keeps the header band off page 1 of a
+    //     self-margined template (`@page :first { margin-top: 0 }`), where the
+    //     content already bleeds to the paper edge and a band would paint over
+    //     the top of the sidebar. A `position: fixed` band has no such
+    //     behaviour: it covers page 1's first 14mm of text.
+    //   - Chromium insets header/footer content by 15pt from the paper edge,
+    //     identically at A4 and Letter and at every margin tried (8/14/20mm).
+    //     Pulling the band back by that much lands it flush: header at 0mm to
+    //     marginTop, footer at pageHeight-marginBottom to pageHeight.
+    if (strip) {
+      // 15pt is the inset; the quarter-millimetre is slop. Two fills that abut
+      // exactly still rasterise with a seam between them — measured one row of
+      // rgb(117,123,134) between a rgb(30,41,59) band and the page's own panel
+      // — so each band is grown to overlap the panel by 0.25mm, and the footer
+      // band is also grown 1mm past the paper edge, where it is clipped, since
+      // it otherwise stopped 0.33mm short and left a white line along the trim.
+      // The header band's overlap also lands on page 1 of a self-margined
+      // template, where the band is otherwise suppressed: 0.25mm of panel
+      // colour over a page that starts with the panel there anyway.
+      const band = (shift, grow) =>
+        `<div style="margin:0;padding:0;font-size:0;line-height:0;width:100%;height:100%;">` +
+        `<div style="width:100%;height:calc(100% + ${grow});${shift};background-image:${strip.image};` +
+        `background-size:${strip.size};background-position:${strip.position};background-repeat:no-repeat;` +
+        `-webkit-print-color-adjust:exact;print-color-adjust:exact;"></div></div>`;
+      pdfOptions.displayHeaderFooter = true;
+      pdfOptions.headerTemplate = band("margin-top:-5.291666mm", "0.25mm");
+      pdfOptions.footerTemplate = band("margin-top:5.041666mm",  "1.25mm");
+    }
     let rawPdf;
     try {
       rawPdf = await page.pdf(dropTrailing
@@ -744,6 +801,53 @@ const renderHtml = async (req, res, next) => {
       // download — fall back to the untrimmed export.
       logger.warn(`[PDF] pageRanges 1-${trimDiag?.pagesNeeded} rejected (${err.message}); exporting all pages`);
       rawPdf = await page.pdf(pdfOptions);
+    }
+
+    // ── Second pass: fill the pages a page-level panel has to cover ──────────
+    // A sidebar panel painted on `.resume-page` stops where that element stops,
+    // and the element stops where the content does — so a resume whose flow
+    // ends halfway down its last page exported with the panel cut off halfway
+    // down, which is the white strip users reported. Stretching the element so
+    // it spans whole pages fixes that, but only if we know how many pages there
+    // really are, and `trimDiag.pagesNeeded` is a lower bound: it divides the
+    // ink height by the printable height and so misses the space that
+    // `break-inside: avoid` atoms push to the next page (measured: navy-gold's
+    // 3-page fixture estimates 2). Pinning anything to that estimate loses
+    // content off the end.
+    //
+    // Chromium is the only thing that knows the real page count, and the only
+    // way to ask is to let it paginate — so the first pass above is rendered
+    // exactly as it is today, its page count is read back, and the panel is
+    // re-rendered against that number with `pageRanges` pinned to it. The
+    // second pass therefore cannot change what the first pass decided: same
+    // layout, same breaks, same page count, only the panel's height differs.
+    if (strip && !stripOnCanvas) {
+      try {
+        const firstBuf  = Buffer.isBuffer(rawPdf) ? rawPdf : Buffer.from(rawPdf);
+        const realPages = (await PDFDocument.load(firstBuf, { updateMetadata: false })).getPageCount();
+        if (realPages > 0) {
+          // One page of deliberate overshoot. Chromium does not fragment a box
+          // across pages to the exact millimetre — measured on a 3-page export,
+          // a box set to the arithmetic sum of the three printable heights
+          // ended 1.7mm above the last page's content box and left a hairline
+          // of white above the footer band. The overshoot absorbs that without
+          // guessing its size, and cannot add a page because `pageRanges` below
+          // is pinned to the count the first pass actually produced.
+          const fillMm = firstPageUsableMm + realPages * otherPageUsableMm;
+          await page.evaluate((mm) => {
+            const root = document.body.firstElementChild;
+            if (root) root.style.setProperty("min-height", mm + "mm", "important");
+            document.querySelectorAll(".resume-page").forEach((el) => {
+              el.style.setProperty("min-height", mm + "mm", "important");
+            });
+          }, fillMm);
+          rawPdf = await page.pdf({ ...pdfOptions, pageRanges: `1-${realPages}` });
+        }
+      } catch (err) {
+        // A failed fill pass must never cost the user their download — ship the
+        // first pass, which is what this endpoint produced before.
+        logger.warn("[PDF] panel fill pass skipped: " + err.message);
+      }
     }
 
     // Newer Puppeteer versions return Uint8Array instead of Buffer.
