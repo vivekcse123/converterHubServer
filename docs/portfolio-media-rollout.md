@@ -129,3 +129,61 @@ Nothing about the public contract changed.
   Visibility is reflected in cache directives instead.
 - **Bytes are buffered, not streamed.** Fine for images of this size; a
   multi-megabyte asset store would want GridFS or S3.
+
+---
+
+## Execution record — 2026-12-30
+
+Migration and release were carried out against production. Verbatim results, so
+a later reader can tell what was actually proven from what was assumed.
+
+**Backup.** `mongodump` of all 14 collections of the production `converterhub`
+database → `scripts/.backups/pre-media-migration-20261229-233430/` (916K).
+That directory is gitignored and was confirmed untracked before any push.
+
+**Migration.** Run from a developer machine (never inside Render, whose disk
+does not hold the files). Dry run first; its counts matched the preflight
+exactly, then `--apply`:
+
+```
+45 files seen, 8 migrated, 37 skipped (orphaned — no owning portfolio)
+```
+
+No local file was deleted and no existing document was modified; the script is
+insert-only (a single `.create`). The 8 rows cover two owners, each with a
+published portfolio.
+
+**Verification.** All 8 migrated blobs are byte-identical to their source files
+by SHA-256 (db-vs-disk), and all four `portfolios` documents were unchanged
+afterwards. Fetched over the public internet from the live API: **8/8 HTTP 200,
+`image/webp`, `content-length` equal to the stored `size`.** The two images that
+returned 404 before the migration (`bf4c4d71…`, `a4ceb374…`, 91192 B each) now
+serve.
+
+**Deployed.** Backend `374f934`; reachable on production as remote `master`
+`f428338` ("Merge pull request #8"), which already contained it. Frontend
+`005438b`, merged to `master` as `a127c33` and built by Vercel as
+`main-VNVZ4ZTO.js`.
+
+> **Render deploys the `dev` branch, not `master`.** This contradicts the
+> frontend, where Vercel deploys `master`. Confirm the branch in the Render
+> dashboard before reasoning about which backend code is live.
+
+**Production browser test.** `scripts/check-production-portfolio.js` loads
+`https://www.apnaconverter.com/p/vivek-kumar` in a clean browser context at
+1440/768/390: **20 checks passed, 0 failed** — renders, one `h1`, zero broken
+images, zero horizontal overflow, no page errors, no failed requests.
+
+**Not proven by that test:** the live portfolio currently references no images
+at all, so the end-to-end *upload → publish → render* path was exercised only
+against local and API-level environments, not through the production UI. A
+human with production credentials should upload one image through the real
+editor and confirm it survives a Render redeploy. Until then, treat the
+rendering half of this rollout as verified at the API layer only.
+
+**Disk cache revalidation.** The six images that also exist on Render's disk
+(they were committed to the repo as an earlier workaround) are served by
+`express.static`, which answers with a weak ETag and currently returns `200`
+rather than `304` on revalidation; only the two Mongo-served images return
+`304`. Correct but not optimal. Removing those six files from the repo would
+route all eight through `serveMedia` and restore strong-ETag revalidation.
