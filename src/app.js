@@ -14,6 +14,8 @@ const { globalRateLimiter,
   downloadRateLimiter,
 } = require("./middleware/rateLimit.middleware");
 const { outputAccess } = require("./middleware/outputAccess.middleware");
+const { outputDelivery } = require("./middleware/outputDelivery.middleware");
+const { OUTPUT_DIR } = require("./config/constants");
 
 const authRoutes = require("./routes/auth.routes");
 const guestRoutes = require("./routes/guest.routes");
@@ -231,14 +233,25 @@ app.use("/api/", globalRateLimiter);
 // Path-traversal rejection, output-scoped authorization and generic refusals
 // live in the middleware so this stays a single wiring line.
 app.use("/outputs", downloadRateLimiter, outputAccess);
+// Durable storage first; falls through to the local disk below for anything
+// converted before the bucket existed.
+app.use("/outputs", outputDelivery);
 app.use(
   "/outputs",
-  express.static(path.join(__dirname, "..", "outputs"), {
+  // OUTPUT_DIR, not a second hardcoded "outputs": conversions write to
+  // OUTPUT_DIR, so if the two ever disagree (which they would the moment
+  // OUTPUT_DIR is pointed at a mounted disk) every download 404s while
+  // conversion still reports success.
+  express.static(OUTPUT_DIR, {
     setHeaders: (res, filePath) => {
-      const fileName = path.basename(filePath);
       res.setHeader("X-Content-Type-Options", "nosniff");
       res.setHeader("Cache-Control", "private, no-store");
-      res.setHeader("Content-Disposition", `attachment; filename="${fileName}"`);
+      // outputAccess sets this from the signed token when it knows the name
+      // the user expects; only fall back to the on-disk UUID if it did not.
+      if (!res.getHeader("Content-Disposition")) {
+        const fileName = path.basename(filePath);
+        res.setHeader("Content-Disposition", `attachment; filename="${fileName}"`);
+      }
     },
   }),
 );
@@ -313,6 +326,19 @@ app.get("/health", async (req, res) => {
       ]);
       payload.storage = { uploadsPending: uploadFiles, outputsReady: outputFiles };
     } catch { payload.storage = { error: "could not read directories" }; }
+
+    // Whether outputs actually survive a restart. Worth reporting because the
+    // failure mode is invisible from the outside: conversions succeed, links
+    // are handed out, and the files are gone after the next deploy.
+    try {
+      const { describeStorage } = require("./services/storage.service");
+      payload.outputStorage = describeStorage();
+      if (!payload.outputStorage.durable) {
+        payload.outputStorage.warning =
+          "Outputs are on the container filesystem and will be lost on restart or deploy. " +
+          "Set STORAGE_DRIVER=r2 with STORAGE_BUCKET and credentials to make them durable.";
+      }
+    } catch (err) { payload.outputStorage = { error: err.message }; }
   }
 
   res.json(payload);

@@ -61,12 +61,52 @@ const logConversion = async (
   }
 };
 
-const buildDownloadUrl = (req, fileName) => {
+/**
+ * Name the browser should save the download as.
+ *
+ * Outputs live on disk under a generated name like `image-to-pdf-<uuid>.pdf`,
+ * and that is what users were actually receiving. The page cannot rename a
+ * cross-origin download — the HTML `download` attribute is ignored across
+ * origins, and in production the site and the API are different hosts — so
+ * whatever the server puts in Content-Disposition is final.
+ *
+ * Keep the user's own basename and take the extension from the produced file:
+ * `Invoice March.docx` converted to PDF arrives as `Invoice March.pdf`.
+ * Returns "" when there is no usable source name, and the caller falls back
+ * to the on-disk name.
+ */
+const downloadNameFor = (sourceName, outputFileName) => {
+  const base = path.basename(sourceName || "", path.extname(sourceName || "")).trim();
+  if (!base) return "";
+  return `${base}${path.extname(outputFileName || "")}`;
+};
+
+/**
+ * Derived from `req` rather than passed by each caller: there are ~19 call
+ * sites and every one of them has already put the upload on the request, so
+ * taking it from there means a new conversion endpoint gets a correct
+ * filename by default instead of silently serving a UUID.
+ */
+const buildDownloadUrl = (req, fileName, downloadName = "") => {
   const base = process.env.BACKEND_URL ||
     `${req.headers["x-forwarded-proto"] || req.protocol}://${req.headers["x-forwarded-host"] || req.get("host")}`;
+  const sourceName =
+    req.file?.originalname ||
+    req.files?.[0]?.originalname ||
+    (Array.isArray(req.files) ? undefined : Object.values(req.files || {})[0]?.[0]?.originalname);
+  const name = downloadName || downloadNameFor(sourceName, fileName);
+  // Stamp who this output belongs to. The token is already scoped to one
+  // file, so this is not what keeps other people out; it is what lets a
+  // download be attributed to an account or guest session after the fact,
+  // and what the ownership check reads when no separate JWT is presented.
+  const owner = {
+    ...(req.user?._id ? { userId: String(req.user._id) } : {}),
+    ...(req.headers["x-session-id"] ? { sid: String(req.headers["x-session-id"]) } : {}),
+  };
   // Signed so guests can collect their own finished conversion without an
-  // account, while /outputs stays closed to everything else.
-  return withDownloadToken(`${base}/outputs/${fileName}`, fileName);
+  // account, while /outputs stays closed to everything else. The display name
+  // rides inside the token for the same reason, see downloadToken.js.
+  return withDownloadToken(`${base}/outputs/${fileName}`, fileName, owner, name);
 };
 
 const cleanup = (filePath) => deleteFile(filePath);
@@ -153,6 +193,28 @@ const verifyOutput = async (outputPath) => {
       { statusCode: 500 },
     );
   }
+
+  // Persist before the caller mints a download URL.
+  //
+  // Every conversion endpoint awaits this immediately before building its
+  // download link, which makes it the one place that can guarantee the
+  // ordering the download contract needs: a token is only ever handed out
+  // for an output that is already durably stored. Doing it per-endpoint
+  // would be 19 chances to forget.
+  //
+  // A failed upload is logged and swallowed rather than failing the
+  // conversion. The local copy is still there and still serves for the rest
+  // of this instance's life, so a transient bucket error costs durability,
+  // not the user's work. On the default local driver this is a no-op.
+  const outName = path.basename(outputPath);
+  const put = await storageService.putOutput(outputPath, outName);
+  if (!put.stored) {
+    logger.warn(
+      `Output "${outName}" could not be persisted (${put.error}); ` +
+      "serving from local disk, which will not survive a restart.",
+    );
+  }
+  return { size: stat.size, stored: put.stored, key: put.key };
 };
 
 const withSingle = (fn, tool) => async (req, res, next) => {
@@ -163,9 +225,11 @@ const withSingle = (fn, tool) => async (req, res, next) => {
     const result = (await tryQueued(req, tool, req.file.path, req.body))
       ?? await fn(req.file.path, req.body);
 
-    await verifyOutput(result.outputPath);
+    const verified = await verifyOutput(result.outputPath);
 
-    const stat = await fse.stat(result.outputPath).catch(() => ({ size: result.size || 0 }));
+    // verifyOutput already stat'd the file, and with a remote driver the
+    // local copy is gone by now, so re-stat'ing here would report 0.
+    const stat = { size: verified?.size || result.size || 0 };
     const out = {
       fileName: result.fileName,
       downloadUrl: buildDownloadUrl(req, result.fileName),
