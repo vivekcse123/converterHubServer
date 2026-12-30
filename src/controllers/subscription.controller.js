@@ -3,7 +3,7 @@ const crypto  = require("crypto");
 const User    = require("../models/User");
 const Payment = require("../models/Payment");
 const {
-  getRazorpay, getPlanIds, getPublicKeyId, getCredentials,
+  getRazorpay, getPlanIds, getPublicKeyId, getCredentials, getMode, VARS,
 } = require("../config/razorpay");
 const { success, error } = require("../utils/response");
 const logger = require("../utils/logger");
@@ -62,7 +62,26 @@ const createSubscription = async (req, res, next) => {
     const planId  = plan === "monthly" ? planIds.monthly : planIds.yearly;
 
     if (!planId) {
-      return error(res, "Subscription plans not configured. Please run setup-razorpay-plans script.", 500);
+      // Name the resolved mode and the exact var that is missing. The old text
+      // said "run setup-razorpay-plans script", which is actively dangerous
+      // advice: the usual cause of this branch is a DEPLOY WITH RAZORPAY_MODE
+      // UNSET, which defaults to "test" (config/razorpay.js) and so reads the
+      // RAZORPAY_TEST_PLAN_* namespace while perfectly good live plan ids sit
+      // unread under RAZORPAY_PLAN_*. Running the script against live
+      // credentials to "fix" that creates a second set of real billable plans.
+      const mode    = getMode();
+      const varName = VARS[mode][plan === "monthly" ? "planMonthly" : "planYearly"];
+      logger.error(
+        `Subscription checkout blocked: no ${plan} plan id for RAZORPAY_MODE=${mode} ` +
+        `(${varName} is unset). If this is production, check that RAZORPAY_MODE=live ` +
+        "is set — it defaults to test, which reads a different namespace.",
+      );
+      return error(
+        res,
+        "Payments are not configured correctly on the server. " +
+        "Our team has been notified — please try again shortly.",
+        503,
+      );
     }
 
     const rzp = getRazorpay();
