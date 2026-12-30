@@ -4,14 +4,20 @@ const User    = require("../models/User");
 const Payment = require("../models/Payment");
 const logger  = require("../utils/logger");
 const { getWebhookSecret, getMode } = require("../config/razorpay");
+const { resolveIsPro } = require("../utils/entitlement");
 
-// Current list prices in paise, mirroring PLANS in subscription.controller.js.
-// Used ONLY as a last-resort fallback when a webhook payload carries no amount
-// — see the note at the renewal Payment.create below for why the payload wins.
+const { PLANS: PLAN_CATALOG, periodEndFor } = require("../config/plans");
+
+// Last-resort fallback when a webhook payload carries no amount — see the note
+// at the renewal Payment.create below for why the payload itself wins. Read
+// from the shared catalogue rather than re-declared, which is how the two
+// copies of these numbers previously drifted after a reprice.
 const PLANS = {
-  monthly:  4900,
-  yearly:  59900,
+  monthly: PLAN_CATALOG.monthly.paise,
+  yearly:  PLAN_CATALOG.yearly.paise,
 };
+
+const PORTFOLIO_PLAN = "portfolio_yearly";
 
 // POST /api/webhooks/razorpay  (raw body required — configured in app.js)
 const razorpayWebhook = async (req, res) => {
@@ -143,6 +149,70 @@ const razorpayWebhook = async (req, res) => {
             "subscription.status": "past_due",
           });
         }
+
+        // A failed ONE-TIME order has no subscription entity at all. Mark the
+        // audit row so a failed checkout is visible in the admin panel instead
+        // of sitting at "created" forever, looking abandoned.
+        const failed = payload.payment?.entity;
+        if (failed?.order_id) {
+          await Payment.findOneAndUpdate(
+            { razorpayOrderId: failed.order_id, status: "created" },
+            { status: "failed", razorpayPaymentId: failed.id },
+          );
+        }
+        break;
+      }
+
+      /**
+       * One-time order captured — currently the Portfolio Only plan.
+       *
+       * This is a SECOND, independent activation path, not a duplicate of
+       * /portfolio/verify. The browser call can simply never arrive: the
+       * customer pays and closes the tab, or the callback fails. Razorpay
+       * still delivers this, so the plan they paid for still activates.
+       *
+       * Both paths are idempotent and converge on the same end state. The
+       * order is identified through our own `created` audit row rather than
+       * an extra orders.fetch — the row was written server-side at
+       * create-order time, so it cannot be influenced by the payload.
+       */
+      case "payment.captured": {
+        const payment = payload.payment?.entity;
+        if (!payment?.order_id) break;
+
+        const row = await Payment.findOne({ razorpayOrderId: payment.order_id });
+        if (!row || row.plan !== PORTFOLIO_PLAN) break;   // not ours to handle
+        if (row.status === "captured") break;             // already processed
+
+        // Trust our stored order amount over the payload, and refuse to
+        // activate on an underpayment.
+        if (Number(payment.amount) !== PLAN_CATALOG[PORTFOLIO_PLAN].paise) {
+          logger.warn(`Webhook: portfolio payment ${payment.id} amount ${payment.amount} != expected — not activating`);
+          break;
+        }
+
+        const user = await User.findById(row.userId).lean();
+        // Never downgrade someone who has since bought the Complete package.
+        const holdsComplete = resolveIsPro(user);
+
+        if (user && !holdsComplete) {
+          const start = new Date();
+          await User.findByIdAndUpdate(row.userId, {
+            "subscription.plan":                   PORTFOLIO_PLAN,
+            "subscription.status":                 "active",
+            "subscription.currentPeriodStart":     start,
+            "subscription.currentPeriodEnd":       periodEndFor(PORTFOLIO_PLAN, start),
+            "subscription.cancelAtPeriodEnd":      false,
+            "subscription.razorpaySubscriptionId": null,
+          });
+        }
+
+        await Payment.findOneAndUpdate(
+          { _id: row._id, status: { $ne: "captured" } },
+          { status: "captured", razorpayPaymentId: payment.id, amount: Number(payment.amount) },
+        );
+
+        logger.info(`Webhook: Portfolio Only captured for user ${row.userId} (payment ${payment.id})`);
         break;
       }
     }

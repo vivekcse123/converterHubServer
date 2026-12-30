@@ -33,7 +33,22 @@
  */
 const RENEWAL_GRACE_MS = 3 * 24 * 60 * 60 * 1000;
 
-const PAID_PLANS = ["monthly", "yearly", "lifetime"];
+const {
+  FULL_PRO_PLANS, PAID_PLAN_KEYS, planCapabilities, CAP,
+} = require("../config/plans");
+
+/**
+ * Plan keys that grant the COMPLETE package.
+ *
+ * Kept as a named export under its original name because callers outside this
+ * module import it. It is no longer "every paid plan": Portfolio Only is paid
+ * but partial, and must never satisfy `resolveIsPro`.
+ */
+const PAID_PLANS = FULL_PRO_PLANS;
+
+/** Every paid plan, Complete and partial alike — used for period/expiry maths. */
+const ALL_PAID_PLANS = PAID_PLAN_KEYS;
+
 const ADMIN_ROLES = ["admin", "superadmin"];
 
 const isAdmin = (user) => ADMIN_ROLES.includes(user?.role);
@@ -78,19 +93,56 @@ function isSubscriptionExpired(sub, now = Date.now()) {
 const PAID_PERIOD_STATUSES = ["active", "past_due", "cancelled"];
 
 /**
- * True when the user currently holds a paid, unexpired subscription.
- * Does not consider admin role — see `resolveIsPro` for that.
+ * True when the user holds ANY paid, unexpired plan — Complete or partial.
+ *
+ * This is the period/expiry question only. It deliberately says nothing about
+ * what the plan unlocks; ask `hasCapability` for that.
  */
-function hasActivePaidPlan(user, now = Date.now()) {
+function hasActiveSubscription(user, now = Date.now()) {
   const sub = user?.subscription;
   if (!PAID_PERIOD_STATUSES.includes(sub?.status)) return false;
-  if (!PAID_PLANS.includes(sub?.plan)) return false;
+  if (!ALL_PAID_PLANS.includes(sub?.plan)) return false;
   return !isSubscriptionExpired(sub, now);
 }
 
-/** The entitlement check every Pro gate should use. */
+/**
+ * True when the user currently holds a paid, unexpired COMPLETE plan.
+ * Does not consider admin role — see `resolveIsPro` for that.
+ *
+ * Narrower than `hasActiveSubscription` on purpose: a Portfolio Only customer
+ * has a live subscription but has not bought the Complete package, and every
+ * `requiresPro` route in the app funnels through here.
+ */
+function hasActivePaidPlan(user, now = Date.now()) {
+  if (!hasActiveSubscription(user, now)) return false;
+  return PAID_PLANS.includes(user?.subscription?.plan);
+}
+
+/** The entitlement check every COMPLETE-package gate should use. */
 function resolveIsPro(user, now = Date.now()) {
   return isAdmin(user) || hasActivePaidPlan(user, now);
+}
+
+/**
+ * Does this user hold capability `cap` right now?
+ *
+ * The check every partial-plan gate must use. `resolveIsPro` answers "did they
+ * buy the whole product", which is the wrong question for anything a partial
+ * plan can also unlock — asking it would hand Portfolio Only customers nothing
+ * they paid for, and asking the inverse (adding them to PAID_PLANS) would hand
+ * them the entire product. Admins keep blanket access, as they do everywhere.
+ */
+function hasCapability(user, cap, now = Date.now()) {
+  if (isAdmin(user)) return true;
+  if (!hasActiveSubscription(user, now)) return false;
+  return planCapabilities(user.subscription.plan).includes(cap);
+}
+
+/** Every capability the user currently holds — handy for /status responses. */
+function resolveCapabilities(user, now = Date.now()) {
+  if (isAdmin(user)) return Object.values(CAP);
+  if (!hasActiveSubscription(user, now)) return [];
+  return planCapabilities(user.subscription.plan).slice();
 }
 
 /**
@@ -100,7 +152,9 @@ function resolveIsPro(user, now = Date.now()) {
  */
 function getUserPlanType(user, now = Date.now()) {
   if (isAdmin(user)) return "admin";
-  if (!hasActivePaidPlan(user, now)) return "free";
+  // Any live paid plan reports its own key, so download logs and per-plan
+  // analytics can tell a Portfolio Only customer apart from a free one.
+  if (!hasActiveSubscription(user, now)) return "free";
   return user.subscription.plan || "monthly";
 }
 
@@ -118,6 +172,9 @@ function getUserPlanType(user, now = Date.now()) {
 function getPlanTier(user, now = Date.now()) {
   const planType = getUserPlanType(user, now);
   if (planType === "admin") return "enterprise";   // unlimited (-1)
+  // Only COMPLETE plans lift the daily quotas. Portfolio Only reaches this
+  // line as "portfolio_yearly" and falls through to the free tier, which is
+  // correct: it buys portfolio templates, not AI and ATS volume.
   if (PAID_PLANS.includes(planType)) return "pro";
   return "free";
 }
@@ -126,8 +183,13 @@ module.exports = {
   RENEWAL_GRACE_MS,
   getPlanTier,
   PAID_PERIOD_STATUSES,
+  PAID_PLANS,
+  ALL_PAID_PLANS,
   isSubscriptionExpired,
+  hasActiveSubscription,
   hasActivePaidPlan,
+  hasCapability,
+  resolveCapabilities,
   resolveIsPro,
   getUserPlanType,
 };

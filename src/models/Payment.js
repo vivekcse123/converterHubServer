@@ -6,8 +6,12 @@ const paymentSchema = new mongoose.Schema(
     userId:   { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true, index: true },
     amount:   { type: Number, required: true },           // paise
     currency: { type: String, default: "INR" },
-    plan:     { type: String, enum: ["monthly", "yearly", "lifetime"], required: true },
-    status:   { type: String, enum: ["captured", "failed", "refunded"], default: "captured" },
+    plan:     { type: String, enum: ["monthly", "yearly", "lifetime", "portfolio_yearly"], required: true },
+    // "created" and "cancelled" added alongside Portfolio Only so an order that
+    // never completes leaves a trace. Previously a Payment row existed only on
+    // success, so a failed or abandoned checkout was invisible to the admin
+    // panel and indistinguishable from a customer who never tried.
+    status:   { type: String, enum: ["created", "captured", "failed", "cancelled", "refunded"], default: "captured" },
     razorpayPaymentId:      String,
     razorpayOrderId:        String,
     razorpaySubscriptionId: String,
@@ -27,6 +31,13 @@ const paymentSchema = new mongoose.Schema(
 );
 
 paymentSchema.index({ userId: 1, createdAt: -1 });
+// Enforces payment idempotency in the DATABASE rather than only in the
+// read-then-write checks in subscription/webhook controllers. Those race:
+// two concurrent Razorpay webhook retries can both pass `findOne` before
+// either inserts, producing duplicate revenue rows and double activation.
+// Sparse, because rows created before capture have no payment id yet.
+paymentSchema.index({ razorpayPaymentId: 1 }, { unique: true, sparse: true });
+paymentSchema.index({ razorpayOrderId: 1 }, { sparse: true });
 paymentSchema.index({ status: 1, createdAt: -1 });   // admin revenue reports / failed-payment dashboards
 paymentSchema.index({ plan: 1, createdAt: -1 });      // plan-breakdown analytics
 

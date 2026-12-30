@@ -7,7 +7,10 @@ const {
 } = require("../config/razorpay");
 const { success, error } = require("../utils/response");
 const logger = require("../utils/logger");
-const { resolveIsPro, isSubscriptionExpired } = require("../utils/entitlement");
+const {
+  resolveIsPro, isSubscriptionExpired, hasActiveSubscription, resolveCapabilities,
+} = require("../utils/entitlement");
+const { PLANS: PLAN_CATALOG, periodEndFor } = require("../config/plans");
 
 // Authoritative server-side prices, in paise. The frontend mirrors these in
 // resume-builder/data/plan-features.ts and webhook.controller.js mirrors the
@@ -21,11 +24,11 @@ const { resolveIsPro, isSubscriptionExpired } = require("../utils/entitlement");
 // Removing the key would throw on `PLANS.lifetime.paise`. Withdrawing a plan
 // from SALE and removing it from ENTITLEMENT are different changes — see
 // utils/entitlement.js, which must keep treating lifetime as never-expiring.
-const PLANS = {
-  monthly:  { paise: 4900,   label: "Pro Monthly"  },
-  yearly:   { paise: 59900,  label: "Pro Yearly"   },
-  lifetime: { paise: 149900, label: "Pro Lifetime", retired: true },
-};
+// Re-exported from config/plans.js, which is now the single source of truth
+// for both price and capability. It used to be declared inline here and
+// mirrored by hand in webhook.controller.js and the frontend — three copies of
+// the same numbers, which is how a reprice goes half-applied.
+const PLANS = PLAN_CATALOG;
 
 // POST /api/subscriptions/create  { plan: 'monthly' | 'yearly' }
 const createSubscription = async (req, res, next) => {
@@ -244,6 +247,13 @@ const getStatus = (req, res) => {
   const isLifetimeActive = isPro && sub.plan === "lifetime";
   const isYearlyActive   = isPro && sub.plan === "yearly";
 
+  // Capabilities, not just the isPro boolean. A Portfolio Only customer is
+  // NOT Pro but does hold portfolio.premiumTemplates, and a client that reads
+  // only `isPro` would hide the templates they just paid for. Clients should
+  // gate on this array; `isPro` stays for the Complete-package surfaces.
+  const capabilities   = resolveCapabilities(req.user);
+  const isPortfolioOnly = hasActiveSubscription(req.user) && sub.plan === "portfolio_yearly";
+
   let daysRemaining = 0;
   if (isLifetimeActive) {
     daysRemaining = -1; // sentinel: never expires
@@ -271,6 +281,15 @@ const getStatus = (req, res) => {
     // purchase CTA. Entitlement is unaffected: isLifetimeActive above still
     // grants Pro and still reports daysRemaining: -1.
     canPurchaseLifetime: false,
+    // Portfolio Only is for sale to anyone who does not already hold a plan
+    // that includes it — i.e. not to Complete subscribers, and not to someone
+    // already inside a paid Portfolio Only period.
+    canPurchasePortfolio: !isPro && !isPortfolioOnly,
+    isPortfolioOnly,
+    capabilities,
+    // One-time 12-month order, not a recurring mandate. Surfaced explicitly so
+    // no client renders "renews automatically" for this plan.
+    autoRenews:          isPro && !isLifetimeActive && !!sub.razorpaySubscriptionId,
     // Surfaced so the client can distinguish "never subscribed" from "lapsed".
     isExpired:           expired,
   });
@@ -411,6 +430,212 @@ const verifyLifetimePayment = async (req, res, next) => {
   }
 };
 
+// ─── Portfolio Only (₹299 / 12 months) ─────────────────────────────────────
+//
+// Sold as a ONE-TIME order rather than a Razorpay recurring subscription.
+// A recurring plan needs a plan id minted through Razorpay's API, and this
+// project holds only live credentials, so creating one is not something that
+// can be done safely from here. The consequence is deliberate and must stay
+// reflected in the UI: there is NO auto-renewal. The plan simply lapses after
+// 12 months and the customer buys again. Nothing may claim otherwise.
+
+const PORTFOLIO_PLAN = "portfolio_yearly";
+
+// POST /api/subscriptions/portfolio/create-order
+const createPortfolioOrder = async (req, res, next) => {
+  try {
+    const existing = req.user.subscription ?? {};
+
+    // Already holds the Complete package: it includes the premium portfolio
+    // templates, so selling this on top would charge for nothing.
+    if (resolveIsPro(req.user)) {
+      return error(
+        res,
+        "Your current plan already includes every portfolio template. No separate purchase is needed.",
+        400,
+      );
+    }
+
+    // Already on Portfolio Only and still inside the paid period.
+    if (hasActiveSubscription(req.user) && existing.plan === PORTFOLIO_PLAN) {
+      return error(res, "You already have an active Portfolio Only plan.", 400);
+    }
+
+    const order = await getRazorpay().orders.create({
+      amount:   PLANS[PORTFOLIO_PLAN].paise,
+      currency: "INR",
+      receipt:  `pf_${req.user._id}_${Date.now()}`,
+      // These notes are the ONLY trustworthy record of what was bought: the
+      // HMAC covers `order_id|payment_id` and says nothing about plan, amount
+      // or buyer, so verification re-fetches the order and reads them back.
+      notes: { plan: PORTFOLIO_PLAN, userId: req.user._id.toString() },
+    });
+
+    // Audit row for an order that has not been paid yet. Without it an
+    // abandoned or failed checkout leaves no trace at all, so the admin panel
+    // cannot tell a customer who tried and failed from one who never tried.
+    // Never counted as revenue — getRevenue filters on status "captured".
+    await Payment.create({
+      userId:          req.user._id,
+      amount:          PLANS[PORTFOLIO_PLAN].paise,
+      plan:            PORTFOLIO_PLAN,
+      status:          "created",
+      razorpayOrderId: order.id,
+      billingCycle:    1,
+    }).catch((e) => logger.warn(`Could not record created-order row: ${e.message}`));
+
+    logger.info(`Portfolio order created: ${order.id} for user ${req.user._id}`);
+
+    success(res, {
+      orderId:  order.id,
+      amount:   order.amount,
+      currency: order.currency,
+      keyId:    getPublicKeyId(),
+      plan:     PORTFOLIO_PLAN,
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+// POST /api/subscriptions/portfolio/verify
+const verifyPortfolioPayment = async (req, res, next) => {
+  try {
+    const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body;
+
+    if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
+      return error(res, "Missing required payment fields.", 400);
+    }
+
+    const expected = crypto
+      .createHmac("sha256", getCredentials().keySecret)
+      .update(`${razorpay_order_id}|${razorpay_payment_id}`)
+      .digest("hex");
+
+    // timingSafeEqual needs equal lengths; a wrong-length signature is simply
+    // invalid, so compare lengths first rather than letting it throw.
+    const sigOk =
+      expected.length === razorpay_signature.length &&
+      crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(razorpay_signature));
+
+    if (!sigOk) {
+      logger.warn(`Portfolio payment signature mismatch for order ${razorpay_order_id}`);
+      return error(res, "Payment verification failed — invalid signature.", 400);
+    }
+
+    // The signature proves Razorpay saw this order/payment pair; it proves
+    // NOTHING about what was bought, for how much, or by whom. Three other
+    // endpoints sign the identical `order_id|payment_id` string with the same
+    // secret (template purchase at ₹29, lifetime, and this one), so without
+    // re-fetching, a genuine ₹29 template payment could be replayed here to
+    // obtain a ₹299 plan. Everything below is that re-fetch.
+    const order = await getRazorpay().orders.fetch(razorpay_order_id);
+
+    if (order.notes?.plan !== PORTFOLIO_PLAN) {
+      logger.warn(`Portfolio verify rejected: order ${razorpay_order_id} plan="${order.notes?.plan}"`);
+      return error(res, "This payment is not for the Portfolio Only plan.", 400);
+    }
+    if (order.notes?.userId && order.notes.userId !== req.user._id.toString()) {
+      logger.warn(`Portfolio verify rejected: order ${razorpay_order_id} belongs to ${order.notes.userId}, caller ${req.user._id}`);
+      return error(res, "This payment does not belong to your account.", 403);
+    }
+    if (Number(order.amount) !== PLANS[PORTFOLIO_PLAN].paise) {
+      logger.warn(`Portfolio verify rejected: order ${razorpay_order_id} amount ${order.amount} != ${PLANS[PORTFOLIO_PLAN].paise}`);
+      return error(res, "Payment amount does not match the Portfolio Only price.", 400);
+    }
+    if (order.currency && order.currency !== "INR") {
+      logger.warn(`Portfolio verify rejected: order ${razorpay_order_id} currency ${order.currency}`);
+      return error(res, "Payment currency does not match.", 400);
+    }
+    // Only an actually-paid order activates anything. Razorpay reports "paid"
+    // once the payment is captured; "created" / "attempted" mean the customer
+    // reached checkout but the money did not land.
+    if (order.status && order.status !== "paid") {
+      logger.warn(`Portfolio verify rejected: order ${razorpay_order_id} status=${order.status}`);
+      return error(res, "This payment has not completed yet.", 400);
+    }
+
+    // Idempotency. A client can call verify twice (retry, double submit,
+    // refreshed tab) and the webhook may arrive concurrently. Activation must
+    // happen at most once.
+    const already = await Payment.findOne({
+      razorpayPaymentId: razorpay_payment_id,
+      status:            "captured",
+    });
+    if (already) {
+      return success(res, { plan: PORTFOLIO_PLAN, status: "active" }, "Portfolio Only plan already active.");
+    }
+
+    // Re-read entitlement at activation time, not from the request snapshot:
+    // if a Complete plan landed between create-order and verify, overwriting
+    // it with the narrower plan would strip capabilities the customer paid
+    // more for. Record the payment, but leave the better subscription alone.
+    const fresh = await User.findById(req.user._id).lean();
+    const keepsBetterPlan = resolveIsPro(fresh);
+
+    if (!keepsBetterPlan) {
+      const start = new Date();
+      await User.findByIdAndUpdate(req.user._id, {
+        "subscription.plan":                   PORTFOLIO_PLAN,
+        "subscription.status":                 "active",
+        "subscription.currentPeriodStart":     start,
+        "subscription.currentPeriodEnd":       periodEndFor(PORTFOLIO_PLAN, start),
+        "subscription.cancelAtPeriodEnd":      false,
+        // One-time order: there is no Razorpay subscription behind this.
+        "subscription.razorpaySubscriptionId": null,
+      });
+    } else {
+      logger.warn(`Portfolio payment ${razorpay_payment_id} recorded but NOT applied — user ${req.user._id} already holds a Complete plan`);
+    }
+
+    // Promote the "created" audit row rather than inserting a second one, so
+    // one checkout is one row. The unique index on razorpayPaymentId is the
+    // backstop if two callers reach this line at once.
+    try {
+      const promoted = await Payment.findOneAndUpdate(
+        { razorpayOrderId: razorpay_order_id, status: "created" },
+        {
+          status:            "captured",
+          razorpayPaymentId: razorpay_payment_id,
+          amount:            Number(order.amount),
+        },
+        { new: true },
+      );
+      if (!promoted) {
+        await Payment.create({
+          userId:            req.user._id,
+          amount:            Number(order.amount),
+          plan:              PORTFOLIO_PLAN,
+          status:            "captured",
+          razorpayPaymentId: razorpay_payment_id,
+          razorpayOrderId:   razorpay_order_id,
+          billingCycle:      1,
+        });
+      }
+    } catch (e) {
+      // A duplicate-key error here means a concurrent caller won the race and
+      // the payment is already recorded — which is the desired end state.
+      if (e.code !== 11000) throw e;
+      logger.info(`Portfolio payment ${razorpay_payment_id} already recorded by a concurrent request`);
+    }
+
+    logger.info(
+      keepsBetterPlan
+        ? `Portfolio Only payment ${razorpay_payment_id} recorded for user ${req.user._id}; existing Complete plan kept`
+        : `Portfolio Only activated for user ${req.user._id} via payment ${razorpay_payment_id}`,
+    );
+    success(
+      res,
+      { plan: PORTFOLIO_PLAN, status: "active", appliedToAccount: !keepsBetterPlan },
+      keepsBetterPlan
+        ? "Payment received. Your existing plan already includes these templates, so it has been left in place."
+        : "Portfolio Only plan activated! All five portfolio templates are now unlocked.",
+    );
+  } catch (err) {
+    next(err);
+  }
+};
+
 module.exports = {
   PLANS,
   createSubscription,
@@ -422,4 +647,6 @@ module.exports = {
   syncResumeCount,
   createLifetimeOrder,
   verifyLifetimePayment,
+  createPortfolioOrder,
+  verifyPortfolioPayment,
 };

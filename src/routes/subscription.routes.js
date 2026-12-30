@@ -6,6 +6,7 @@ const {
   createSubscription, verifySubscription, cancelSubscription,
   getStatus, getPaymentHistory, trackDownload, syncResumeCount,
   createLifetimeOrder, verifyLifetimePayment,
+  createPortfolioOrder, verifyPortfolioPayment,
 } = require("../controllers/subscription.controller");
 const { protect } = require("../middleware/auth.middleware");
 const { validate } = require("../middleware/validate.middleware");
@@ -46,6 +47,23 @@ router.post(
   ],
   validate,
   verifyLifetimePayment
+);
+
+// ─── Portfolio Only (₹299 / 12 months) ────────────────────────────────────
+// Both behind `protect` via router.use above, so an anonymous caller cannot
+// mint an order. No `plan` field is accepted on either route: the plan is
+// fixed server-side and re-read from the Razorpay order at verification, so
+// there is nothing here for a client to tamper with.
+router.post("/portfolio/create-order", createPortfolioOrder);
+router.post(
+  "/portfolio/verify",
+  [
+    body("razorpay_order_id").notEmpty(),
+    body("razorpay_payment_id").notEmpty(),
+    body("razorpay_signature").notEmpty(),
+  ],
+  validate,
+  verifyPortfolioPayment
 );
 
 module.exports = router;
