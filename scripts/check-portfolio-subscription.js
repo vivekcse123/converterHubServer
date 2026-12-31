@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Portfolio Only (₹299/yr) — payment, entitlement and regression suite.
+ * Portfolio Only (₹149/yr) — payment, entitlement and regression suite.
  *
  * WHAT THIS DOES AND DOES NOT PROVE
  *
@@ -174,10 +174,20 @@ async function buyPortfolio(app) {
 
   // ═══ 0. Pricing ═════════════════════════════════════════════════════════
   section("0. Pricing is configured, not hardcoded");
-  check("Portfolio Only is ₹299 (29900 paise)", PLANS.portfolio_yearly.paise === 29900,
+  check("Portfolio Only is ₹149 (14900 paise)", PLANS.portfolio_yearly.paise === 14900,
     `${PLANS.portfolio_yearly.paise}`);
   check("Monthly unchanged at ₹49",  PLANS.monthly.paise === 4900,  `${PLANS.monthly.paise}`);
-  check("Yearly unchanged at ₹599",  PLANS.yearly.paise === 59900,  `${PLANS.yearly.paise}`);
+  check("Yearly repriced to ₹299",   PLANS.yearly.paise === 29900,  `${PLANS.yearly.paise}`);
+  // Yearly must stay below a year of Monthly, or the "save 49%" copy on the
+  // pricing page, the homepage badge and YEARLY_EXTRA all become false.
+  check("Yearly is cheaper than 12 × Monthly, as the copy claims",
+    PLANS.yearly.paise < PLANS.monthly.paise * 12,
+    `₹${PLANS.yearly.paise / 100} vs ₹${(PLANS.monthly.paise * 12) / 100}`);
+  // Portfolio Only must stay below Yearly, or the cheaper plan would cost more
+  // than the one that is a strict superset of it.
+  check("Portfolio Only is cheaper than the Complete package it is a subset of",
+    PLANS.portfolio_yearly.paise < PLANS.yearly.paise,
+    `₹${PLANS.portfolio_yearly.paise / 100} vs ₹${PLANS.yearly.paise / 100}`);
   check("Portfolio Only is 12 months", PLANS.portfolio_yearly.durationMonths === 12);
   check("Portfolio Only is NOT fullPro", PLANS.portfolio_yearly.fullPro === false);
   check("Portfolio Only is not advertised as recurring",
@@ -205,7 +215,7 @@ async function buyPortfolio(app) {
     })));
     check("A7 exactly ONE payment row for the order",
       (await Payment.countDocuments({ razorpayPaymentId: paymentId })) === 1);
-    check("A8 recorded amount is ₹299", (await Payment.findOne({ razorpayPaymentId: paymentId })).amount === 29900);
+    check("A8 recorded amount is ₹149", (await Payment.findOne({ razorpayPaymentId: paymentId })).amount === 14900);
   }
 
   // ═══ Plan isolation — the core security property ════════════════════════
@@ -241,14 +251,14 @@ async function buyPortfolio(app) {
     check("E1b no activation after forged signature",
       (await reload(u._id)).subscription.plan !== "portfolio_yearly");
 
-    // Replay a genuine ₹29 template order against the ₹299 endpoint. Same
+    // Replay a genuine ₹29 template order against the ₹149 endpoint. Same
     // signed string, same secret — only the order re-fetch stops this.
     const cheap = makeOrder({ amount: 2900, notes: { templateId: "tech", userId: String(u._id) }, status: "paid" });
     const replay = await request(app).post("/api/subscriptions/portfolio/verify").send({
       razorpay_order_id: cheap.id, razorpay_payment_id: pid,
       razorpay_signature: sign(cheap.id, pid),
     });
-    check("E2 ₹29 template order replayed at ₹299 endpoint is rejected", replay.status === 400,
+    check("E2 ₹29 template order replayed at ₹149 endpoint is rejected", replay.status === 400,
       `status=${replay.status} body=${JSON.stringify(replay.body?.message ?? "")}`);
 
     // Right plan note, wrong amount.
@@ -260,7 +270,7 @@ async function buyPortfolio(app) {
     check("E3 underpaid order (₹1) rejected", under.status === 400, `status=${under.status}`);
 
     // Someone else's order.
-    const other = makeOrder({ amount: 29900, notes: { plan: "portfolio_yearly", userId: String(new mongoose.Types.ObjectId()) }, status: "paid" });
+    const other = makeOrder({ amount: PLANS.portfolio_yearly.paise, notes: { plan: "portfolio_yearly", userId: String(new mongoose.Types.ObjectId()) }, status: "paid" });
     const foreign = await request(app).post("/api/subscriptions/portfolio/verify").send({
       razorpay_order_id: other.id, razorpay_payment_id: pid,
       razorpay_signature: sign(other.id, pid),
@@ -268,7 +278,7 @@ async function buyPortfolio(app) {
     check("E4 another customer's order rejected (403)", foreign.status === 403, `status=${foreign.status}`);
 
     // Wrong currency.
-    const usd = makeOrder({ amount: 29900, currency: "USD", notes: { plan: "portfolio_yearly", userId: String(u._id) }, status: "paid" });
+    const usd = makeOrder({ amount: PLANS.portfolio_yearly.paise, currency: "USD", notes: { plan: "portfolio_yearly", userId: String(u._id) }, status: "paid" });
     const wrongCcy = await request(app).post("/api/subscriptions/portfolio/verify").send({
       razorpay_order_id: usd.id, razorpay_payment_id: pid,
       razorpay_signature: sign(usd.id, pid),
@@ -315,7 +325,7 @@ async function buyPortfolio(app) {
 
     const wh = await webhookPost(app, {
       event: "payment.failed",
-      payload: { payment: { entity: { id: "pay_TESTFAILED", order_id: orderId, amount: 29900 } } },
+      payload: { payment: { entity: { id: "pay_TESTFAILED", order_id: orderId, amount: PLANS.portfolio_yearly.paise } } },
     });
     check("B1 payment.failed webhook accepted", wh.status === 200, `status=${wh.status}`);
     check("B2 audit row marked failed",
@@ -343,7 +353,7 @@ async function buyPortfolio(app) {
 
     const body = {
       event: "payment.captured",
-      payload: { payment: { entity: { id: pid, order_id: orderId, amount: 29900 } } },
+      payload: { payment: { entity: { id: pid, order_id: orderId, amount: PLANS.portfolio_yearly.paise } } },
     };
     const r1 = await webhookPost(app, body);
     const r2 = await webhookPost(app, body);

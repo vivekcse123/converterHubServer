@@ -72,7 +72,17 @@ const PLANS = {
     capabilities: COMPLETE_CAPABILITIES,
   },
   yearly: {
-    paise: 59900,
+    // Repriced ₹599 → ₹299 on 2026-12-31.
+    //
+    // WARNING: this figure does NOT decide what a yearly subscriber is
+    // charged. Monthly and Yearly bill through `subscriptions.create({
+    // plan_id })`, and the amount lives on the immutable Razorpay plan, not
+    // here. Changing this value alone repriced the DISPLAY and the server-side
+    // validation while Razorpay kept charging the old plan's amount. The plan
+    // id in RAZORPAY_PLAN_YEARLY must be recreated and repointed for this to
+    // take effect — see scripts/check-plan-price-drift.js, which fails when
+    // this value and the live plan disagree.
+    paise: 29900,
     label: "Pro Yearly",
     durationMonths: 12,
     fullPro: true,
@@ -90,7 +100,7 @@ const PLANS = {
   },
 
   /**
-   * Portfolio Only — ₹299 a year, added 2026-12-30.
+   * Portfolio Only — ₹149 a year (was ₹299 until 2026-12-31), added 2026-12-30.
    *
    * Scope was decided deliberately and is narrower than the brief first
    * implied. Building, customising, publishing and managing a portfolio, the
@@ -108,7 +118,11 @@ const PLANS = {
    * expires after 12 months and the customer buys again.
    */
   portfolio_yearly: {
-    paise: 29900,
+    // Repriced ₹299 → ₹149 on 2026-12-31. Unlike Monthly/Yearly this one IS
+    // authoritative: Portfolio Only is a one-time order created with an
+    // explicit `amount`, so the charge comes from this value and the change
+    // takes effect immediately with no Razorpay-side work.
+    paise: 14900,
     label: "Portfolio Only (Yearly)",
     durationMonths: 12,
     fullPro: false,

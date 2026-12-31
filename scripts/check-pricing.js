@@ -2,13 +2,13 @@
 /**
  * Pricing contract test — run: node scripts/pricing.test.js   (exits non-zero on failure)
  *
- * Pins the 2026-12-27 reprice (Monthly ₹49, Yearly ₹599, Lifetime withdrawn
+ * Pins the 2026-12-31 reprice (Monthly ₹49, Yearly ₹299, Lifetime withdrawn
  * from sale) against the ACTUAL controller code paths, not against a copy of
  * the constants. Razorpay and Mongoose are stubbed, so this touches no
  * network and no database and is safe to run against live keys.
  *
  * What it proves:
- *   1. /subscriptions/create quotes 4900 paise for monthly, 59900 for yearly.
+ *   1. /subscriptions/create quotes 4900 paise for monthly, 29900 for yearly.
  *   2. Those amounts are sent to Razorpay on the right billing interval
  *      (the monthly plan id for monthly, the yearly plan id for yearly).
  *   3. Activation writes a period end one month / one year out.
@@ -95,8 +95,8 @@ const run = async (handler, req) => { const res = mkRes(); await handler(req, re
 
   rzpCalls.subscriptions.length = 0;
   const yearly = await run(ctrl.createSubscription, { body: { plan: "yearly" }, user: mkUser({}) });
-  check("yearly checkout quotes 59900 paise (₹599)", () =>
-    assert.strictEqual(yearly.body.data.amount, 59900));
+  check("yearly checkout quotes 29900 paise (₹299)", () =>
+    assert.strictEqual(yearly.body.data.amount, 29900));
   check("yearly uses the YEARLY razorpay plan id", () =>
     assert.strictEqual(rzpCalls.subscriptions[0].plan_id, process.env.RAZORPAY_PLAN_YEARLY));
   check("yearly total_count is 10 year-renewals, not 120 months", () =>
@@ -112,7 +112,7 @@ const run = async (handler, req) => { const res = mkRes(); await handler(req, re
   const crypto = require("crypto");
   const sign = (pid, sid) => crypto.createHmac("sha256", process.env.RAZORPAY_KEY_SECRET).update(`${pid}|${sid}`).digest("hex");
 
-  for (const [plan, paise, months] of [["monthly", 4900, 1], ["yearly", 59900, 12]]) {
+  for (const [plan, paise, months] of [["monthly", 4900, 1], ["yearly", 29900, 12]]) {
     const start = Math.floor(Date.now() / 1000);
     const endTs = Math.floor(new Date(new Date().setMonth(new Date().getMonth() + months)).getTime() / 1000);
     fetchedSub = { id: "sub_TEST", notes: { userId: "u1", plan }, current_start: start, current_end: endTs, paid_count: 1 };
@@ -161,9 +161,9 @@ const run = async (handler, req) => { const res = mkRes(); await handler(req, re
   await renewal("monthly", 4900);
   check("new ₹49 monthly renewal records 4900", () =>
     assert.strictEqual(paymentWrites[0].amount, 4900));
-  await renewal("yearly", 59900);
-  check("new ₹599 yearly renewal records 59900", () =>
-    assert.strictEqual(paymentWrites[0].amount, 59900));
+  await renewal("yearly", 29900);
+  check("new ₹299 yearly renewal records 29900", () =>
+    assert.strictEqual(paymentWrites[0].amount, 29900));
 
   // ── 5. lifetime is unavailable for new purchases ───────────────────────
   console.log("\n── lifetime withdrawn from sale ──");

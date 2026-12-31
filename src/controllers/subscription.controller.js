@@ -431,7 +431,7 @@ const verifyLifetimePayment = async (req, res, next) => {
   }
 };
 
-// ─── Portfolio Only (₹299 / 12 months) ─────────────────────────────────────
+// ─── Portfolio Only (₹149 / 12 months) ─────────────────────────────────────
 //
 // Sold as a ONE-TIME order rather than a Razorpay recurring subscription.
 // A recurring plan needs a plan id minted through Razorpay's API, and this
@@ -595,7 +595,7 @@ const verifyPortfolioPayment = async (req, res, next) => {
     // endpoints sign the identical `order_id|payment_id` string with the same
     // secret (template purchase at ₹29, lifetime, and this one), so without
     // re-fetching, a genuine ₹29 template payment could be replayed here to
-    // obtain a ₹299 plan. Everything below is that re-fetch.
+    // obtain a ₹149 plan. Everything below is that re-fetch.
     const order = await getRazorpay().orders.fetch(razorpay_order_id);
 
     if (order.notes?.plan !== PORTFOLIO_PLAN) {
