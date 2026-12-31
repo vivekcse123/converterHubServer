@@ -51,14 +51,16 @@ const ttlSeconds = () => Math.max(300, FILE_EXPIRY_HOURS * 60 * 60);
  * @param {string} fileName bare output filename (no path separators)
  * @param {{ sid?: string, userId?: string }} [owner]
  */
-const signDownloadToken = (fileName, owner = {}) => {
+const signDownloadToken = (fileName, owner = {}, downloadName = "") => {
   if (!fileName || typeof fileName !== "string") {
     throw new Error("signDownloadToken requires a fileName");
   }
+  const n = safeDownloadName(downloadName);
   return jwt.sign(
     {
       typ: TYPE_DOWNLOAD,
       f: fileName,
+      ...(n ? { n } : {}),
       ...(owner.sid ? { sid: owner.sid } : {}),
       ...(owner.userId ? { uid: owner.userId } : {}),
     },
@@ -66,6 +68,48 @@ const signDownloadToken = (fileName, owner = {}) => {
     { expiresIn: ttlSeconds() },
   );
 };
+
+/**
+ * The name the browser should save the file as.
+ *
+ * This has to be carried *inside the signed token* rather than taken from a
+ * query parameter, for two reasons. First, the frontend cannot set it: the
+ * HTML `download` attribute is ignored on cross-origin links, and the page
+ * (apnaconverter.com) and the files (the API host) are different origins, so
+ * Content-Disposition from the server is the only thing that decides the saved
+ * filename. Second, an unsigned name would be attacker-controlled input going
+ * straight into a response header.
+ *
+ * Returns "" when nothing usable survives, and the caller falls back to the
+ * on-disk name.
+ */
+function safeDownloadName(raw) {
+  if (!raw || typeof raw !== "string") return "";
+  const cleaned = raw
+    .replace(/[\r\n\0]/g, "")          // header injection
+    .replace(/[\\/]/g, "")             // path separators
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u001f\u007f]/g, "")
+    .replace(/^\.+/, "")                // no leading dots -> no hidden/relative names
+    .trim();
+  if (!cleaned || cleaned === "." || cleaned === "..") return "";
+  return cleaned.slice(0, 180);
+}
+
+/**
+ * Render a Content-Disposition value that every browser reads correctly.
+ *
+ * Two forms on purpose: a quote-stripped ASCII `filename=` that old parsers
+ * understand, and an RFC 5987 `filename*=UTF-8''...` that carries the real
+ * name. Browsers that understand the second prefer it, so a name with
+ * non-ASCII characters still arrives intact.
+ */
+function contentDisposition(name) {
+  const safe = safeDownloadName(name);
+  if (!safe) return "";
+  const ascii = safe.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_");
+  return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(safe)}`;
+}
 
 /**
  * Verify a token and confirm it was minted for `fileName`.
@@ -112,8 +156,8 @@ const verifyDownloadToken = (token, fileName) => {
  * @param {string} fileName the output filename the token should authorize
  * @param {{ sid?: string, userId?: string }} [owner]
  */
-const withDownloadToken = (url, fileName, owner = {}) => {
-  const token = signDownloadToken(fileName, owner);
+const withDownloadToken = (url, fileName, owner = {}, downloadName = "") => {
+  const token = signDownloadToken(fileName, owner, downloadName);
   const sep = url.includes("?") ? "&" : "?";
   return `${url}${sep}dl=${encodeURIComponent(token)}`;
 };
@@ -132,6 +176,8 @@ const newSessionId = () => crypto.randomUUID();
 
 module.exports = {
   signDownloadToken,
+  safeDownloadName,
+  contentDisposition,
   withDownloadToken,
   verifyDownloadToken,
   signGuestSession,

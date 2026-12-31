@@ -88,6 +88,9 @@ router.get("/resume-logs", requirePermission("analytics.view"), require("../cont
 // ── Portfolios ────────────────────────────────────────────────────────────────
 router.use("/portfolios", require("./adminPortfolio.routes"));
 
+// ── Marketing: coupons ───────────────────────────────────────────────────────
+router.use("/coupons", require("./adminCoupon.routes"));
+
 // ── Activity Logs ────────────────────────────────────────────────────────────
 router.use("/activity-logs", require("./activityLog.routes"));
 

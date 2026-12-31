@@ -31,6 +31,11 @@ conversionHistorySchema.index({ tool: 1, createdAt: -1 });
 conversionHistorySchema.index({ status: 1, createdAt: -1 });   // admin filtering by status + time range
 conversionHistorySchema.index({ user: 1, status: 1 });         // "my failed conversions" queries
 
+// Download authorization reads by output filename on every /outputs request
+// that presents a user JWT rather than a per-file download token. Without
+// this index that check is a collection scan on the hot download path.
+conversionHistorySchema.index({ "outputFile.fileName": 1 });
+
 // TTL: 30 days
 conversionHistorySchema.index({ createdAt: 1 }, { expireAfterSeconds: 2_592_000 });
 

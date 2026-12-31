@@ -5,6 +5,41 @@ const http = require("http");
 const app = require("./src/app");
 const { connectDB } = require("./src/config/db");
 const logger = require("./src/utils/logger");
+const { describeConfig } = require("./src/config/razorpay");
+
+/**
+ * Report payment configuration at boot.
+ *
+ * A bad Razorpay config used to announce itself only when a customer clicked
+ * Buy and got a 503 — the server started perfectly happily with no usable
+ * credentials. Checking once here turns a silent revenue outage into a line in
+ * the startup log. Never logs a secret: describeConfig() redacts the key id and
+ * reports the secrets as booleans only.
+ */
+function logPaymentConfig() {
+  let cfg;
+  try {
+    cfg = describeConfig();
+  } catch (err) {
+    logger.error(`Payments: MISCONFIGURED — ${err.message} Checkout will fail for every customer.`);
+    return;
+  }
+
+  const problems = [];
+  if (!cfg.keySecretSet || cfg.keyId === "(unset)") {
+    problems.push(`${cfg.varNames.keyId}/${cfg.varNames.keySecret} not set`);
+  }
+  // Without this, every webhook is rejected — so payments that complete at
+  // Razorpay but never return to the browser are silently never activated.
+  if (!cfg.webhookSecretSet) problems.push(`${cfg.varNames.webhookSecret} not set (webhooks will be rejected)`);
+
+  if (problems.length) {
+    logger.error(`Payments: mode=${cfg.mode} key=${cfg.keyId} — ${problems.join("; ")}`);
+  } else {
+    logger.info(`Payments: mode=${cfg.mode} key=${cfg.keyId} webhook=configured`);
+  }
+  if (cfg.mode === "live") logger.warn("Payments: LIVE mode — real customer money.");
+}
 const { scheduleFileCleanup } = require("./src/utils/fileCleanup");
 const { ensureDirectories } = require("./src/config/constants");
 const { initSocket } = require("./sockets/index");
@@ -98,6 +133,7 @@ const startServer = async () => {
     httpServer.listen(PORT, () => {
       logger.info(`Converter Hub API v2.0 → http://localhost:${PORT}`);
       logger.info(`Environment: ${process.env.NODE_ENV || "development"}`);
+      logPaymentConfig();
       // Pre-warm Puppeteer browser + cache Google Fonts so first PDF request is fast.
       warmupPdf();
     });

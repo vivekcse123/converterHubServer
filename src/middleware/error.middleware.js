@@ -102,6 +102,18 @@ const classifyError = (err) => {
     };
   }
 
+  // Razorpay is not configured on this host (missing keys, bad RAZORPAY_MODE,
+  // credentials crossed between modes). Raised only by config/razorpay.js, and
+  // always an operator fault — so the customer gets a plain "try later", never
+  // the underlying message, which names internal env vars. The real reason is
+  // already in the logs above, where whoever has to fix it will look.
+  if (code === "PAYMENT_CONFIG") {
+    return {
+      statusCode: 503,
+      message: "Payments are temporarily unavailable. Nothing has been charged — please try again shortly.",
+    };
+  }
+
   // Network / connection errors
   if (code === "ECONNREFUSED" || code === "ENOTFOUND" || code === "ECONNRESET") {
     return { statusCode: 503, message: "A connection error occurred. Please check your network and try again." };

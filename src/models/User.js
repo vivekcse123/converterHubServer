@@ -48,7 +48,11 @@ const userSchema = new mongoose.Schema(
     subscription: {
       plan: {
         type: String,
-        enum: ["free", "monthly", "yearly", "lifetime"],
+        // "portfolio_yearly" added 2026-12-30 (Portfolio Only, ₹299/yr). Purely
+        // additive: every value that was valid before is still valid, so no
+        // existing user document needs migrating. The key is snake_cased to
+        // stay distinguishable from the Complete plans in analytics group-bys.
+        enum: ["free", "monthly", "yearly", "lifetime", "portfolio_yearly"],
         default: "free",
       },
       status: {

@@ -11,6 +11,7 @@ const queueService = require("../services/queue.service");
 const { ADMIN_PERMISSIONS } = require("../config/adminPermissions");
 const { logActivity } = require("../utils/activityLog");
 const { getRazorpay } = require("../config/razorpay");
+const { PAID_PLAN_KEYS, periodEndFor } = require("../config/plans");
 
 // Fields that must never appear in API responses even when using .lean()
 const SENSITIVE_FIELDS = ["password", "refreshTokens", "passwordResetToken", "passwordResetExpires"];
@@ -128,7 +129,45 @@ const updateUser = async (req, res, next) => {
       }
       update.role = role;
     }
-    if (plan !== undefined) update["subscription.plan"] = plan;
+    // Manual plan grants write the WHOLE subscription, not just the plan name.
+    //
+    // Writing subscription.plan alone was inert or unbounded depending on the
+    // row it landed on: entitlement requires status to be active/past_due/
+    // cancelled, so granting a plan over a status of "free" changed nothing,
+    // while granting it over an active row left currentPeriodEnd untouched —
+    // and an absent period end fails open by design, so the grant never
+    // expired. Both are wrong for a plan someone is meant to pay for.
+    let planChange = null;
+    if (plan !== undefined) {
+      const isPaid = PAID_PLAN_KEYS.includes(plan);
+      if (plan !== "free" && !isPaid) {
+        return error(res, `Unknown plan '${plan}'.`, 400);
+      }
+      const before = await User.findById(req.params.id).select("subscription email").lean();
+      if (!before) return error(res, "User not found", 404);
+
+      update["subscription.plan"] = plan;
+      if (isPaid) {
+        update["subscription.status"] = "active";
+        // null for lifetime, which has no period — the same shape the paid
+        // activation paths write.
+        update["subscription.currentPeriodEnd"] = periodEndFor(plan);
+      } else {
+        update["subscription.status"] = "free";
+        update["subscription.currentPeriodEnd"] = null;
+      }
+
+      planChange = {
+        from: before.subscription?.plan ?? "free",
+        to: plan,
+        fromStatus: before.subscription?.status ?? "free",
+        fromPeriodEnd: before.subscription?.currentPeriodEnd ?? null,
+        toPeriodEnd: update["subscription.currentPeriodEnd"],
+        // Flags a grant that was not paid for, so revenue reports and the
+        // subscriber list can be reconciled against Payment rows later.
+        grantedManually: isPaid,
+      };
+    }
     if (isActive !== undefined) update.isActive = isActive;
     if (adminNotes !== undefined) update.adminNotes = adminNotes;
 
@@ -137,7 +176,13 @@ const updateUser = async (req, res, next) => {
       runValidators: true,
     });
     if (!user) return error(res, "User not found", 404);
-    logActivity(req, "user.update", "User", user._id, user.email, { fields: Object.keys(update) });
+    logActivity(req, "user.update", "User", user._id, user.email, {
+      fields: Object.keys(update),
+      // Recorded separately from `fields` because "which keys changed" does
+      // not say what entitlement was handed out, and this is the one field on
+      // this endpoint that is worth money.
+      ...(planChange ? { planChange } : {}),
+    });
     success(res, { user }, "User updated");
   } catch (err) {
     next(err);
@@ -613,12 +658,16 @@ const getDetailedSubscriptionStats = async (req, res, next) => {
     const in7Days = new Date(Date.now() + 7 * 86_400_000);
 
     const [
-      totalFree, totalMonthly, totalYearly, totalActive, totalExpired,
+      totalFree, totalMonthly, totalYearly, totalPortfolioOnly, totalActive, totalExpired,
       totalCancelled, expiringSoon, adminGranted, totalSuspended, totalBanned,
     ] = await Promise.all([
       User.countDocuments({ "subscription.plan": "free" }),
       User.countDocuments({ "subscription.plan": "monthly", "subscription.status": "active" }),
       User.countDocuments({ "subscription.plan": "yearly",  "subscription.status": "active" }),
+      // Portfolio Only subscribers, counted separately from the Complete
+      // package: they are paying customers but hold a different entitlement,
+      // and rolling them into totalYearly would overstate Complete adoption.
+      User.countDocuments({ "subscription.plan": "portfolio_yearly", "subscription.status": "active" }),
       User.countDocuments({ "subscription.status": "active" }),
       User.countDocuments({ "subscription.status": { $in: ["expired","past_due"] } }),
       User.countDocuments({ "subscription.status": "cancelled" }),
@@ -629,9 +678,12 @@ const getDetailedSubscriptionStats = async (req, res, next) => {
     ]);
 
     success(res, {
-      totalFree, totalMonthly, totalYearly, totalActive,
+      totalFree, totalMonthly, totalYearly, totalPortfolioOnly, totalActive,
       totalExpired, totalCancelled, expiringSoon, adminGranted,
       totalSuspended, totalBanned,
+      // Complete-package subscribers only — what "Pro" meant before the
+      // Portfolio Only plan existed, kept distinct so the two never blur.
+      totalComplete: totalMonthly + totalYearly,
     });
   } catch (err) {
     next(err);
@@ -646,13 +698,27 @@ const getRevenue = async (req, res, next) => {
     const monthStart  = new Date(now.getFullYear(), now.getMonth(), 1);
     const yearStart   = new Date(now.getFullYear(), 0, 1);
 
-    const [todayRev, monthRev, yearRev, totalRev, monthlyCount, yearlyCount] = await Promise.all([
+    // Revenue split per plan, so "which plan earns what" is answerable
+    // without exporting the payments table. Only "captured" rows count:
+    // "created", "failed" and "cancelled" are checkout attempts, not money.
+    const revenueByPlan = Payment.aggregate([
+      { $match: { status: "captured" } },
+      { $group: { _id: "$plan", total: { $sum: "$amount" }, count: { $sum: 1 } } },
+      { $sort: { total: -1 } },
+    ]);
+
+    const [
+      todayRev, monthRev, yearRev, totalRev,
+      monthlyCount, yearlyCount, portfolioCount, byPlan,
+    ] = await Promise.all([
       Payment.aggregate([{ $match: { status: "captured", createdAt: { $gte: todayStart } } }, { $group: { _id: null, total: { $sum: "$amount" } } }]),
       Payment.aggregate([{ $match: { status: "captured", createdAt: { $gte: monthStart } } }, { $group: { _id: null, total: { $sum: "$amount" } } }]),
       Payment.aggregate([{ $match: { status: "captured", createdAt: { $gte: yearStart } } },  { $group: { _id: null, total: { $sum: "$amount" } } }]),
       Payment.aggregate([{ $match: { status: "captured" } }, { $group: { _id: null, total: { $sum: "$amount" }, count: { $sum: 1 } } }]),
       Payment.countDocuments({ plan: "monthly", status: "captured" }),
       Payment.countDocuments({ plan: "yearly",  status: "captured" }),
+      Payment.countDocuments({ plan: "portfolio_yearly", status: "captured" }),
+      revenueByPlan,
     ]);
 
     const toRupees = (agg) => ((agg[0]?.total ?? 0) / 100).toFixed(2);
@@ -663,8 +729,14 @@ const getRevenue = async (req, res, next) => {
       thisYear:       toRupees(yearRev),
       total:          toRupees(totalRev),
       totalPayments:  totalRev[0]?.count ?? 0,
-      monthlyPayments: monthlyCount,
-      yearlyPayments:  yearlyCount,
+      monthlyPayments:   monthlyCount,
+      yearlyPayments:     yearlyCount,
+      portfolioPayments:  portfolioCount,
+      byPlan: byPlan.map((r) => ({
+        plan:    r._id,
+        revenue: (r.total / 100).toFixed(2),
+        count:   r.count,
+      })),
     });
   } catch (err) {
     next(err);

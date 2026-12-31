@@ -8,11 +8,12 @@ const Portfolio = require("../models/Portfolio");
 const PortfolioMedia = require("../models/PortfolioMedia");
 const PortfolioMessage = require("../models/PortfolioMessage");
 const User = require("../models/User");
-const { withDraft, withPublished, upgradeLegacyPortfolio, DEFAULT_THEME } = require("../utils/portfolioUpgrade");
+const { withDraft, withPublished, publicPortfolioView, upgradeLegacyPortfolio, DEFAULT_THEME } = require("../utils/portfolioUpgrade");
 const { success, error } = require("../utils/response");
 const { PORTFOLIO_MEDIA_DIR } = require("../config/constants");
 const { handlePortfolioImageUpload } = require("../config/portfolioMulter");
-const { resolveIsPro } = require("../utils/entitlement");
+const { hasCapability } = require("../utils/entitlement");
+const { CAP } = require("../config/plans");
 const { sendPortfolioEnquiryEmail } = require("../services/email.service");
 const logger = require("../utils/logger");
 
@@ -346,18 +347,23 @@ const saveDraft = async (req, res, next) => {
     const nextTheme = sanitizeTheme(theme);
     const currentTemplate = resolveTemplateId(current && current.theme && current.theme.templateId);
 
-    // Premium templates require Pro — but only to SWITCH TO one. A customer
+    // Premium templates are paid — but only to SWITCH TO one. A customer
     // whose subscription lapsed while already on a premium template keeps
     // saving normally; locking them out of their own content would risk losing
     // work over a billing state, which is a disproportionate response.
+    //
+    // Asks for the CAPABILITY, not for Pro. The Portfolio Only plan (₹299/yr)
+    // buys exactly this and nothing else, so a `resolveIsPro` check here would
+    // refuse the one thing those customers actually paid for.
     if (
       PREMIUM_TEMPLATES.includes(nextTheme.templateId) &&
       nextTheme.templateId !== currentTemplate &&
-      !resolveIsPro(req.user)
+      !hasCapability(req.user, CAP.PORTFOLIO_PREMIUM_TEMPLATES)
     ) {
       return error(
         res,
-        "That template is part of Pro. Professional Minimal and Creative Portfolio are free to use and publish.",
+        "That template is part of Pro or the Portfolio Only plan. " +
+        "Professional Minimal and Creative Portfolio are free to use and publish.",
         403
       );
     }
@@ -522,14 +528,22 @@ const listMessages = async (req, res, next) => {
 };
 
 // GET /api/public/portfolio/:username  (public, no auth — reads `published` only)
+//
+// `publicPortfolioView` is what makes the "published only" in that line true.
+// Before it, this handler returned the raw document, `draft` included.
 const getPublicPortfolio = async (req, res, next) => {
   try {
     const portfolio = await Portfolio.findOne({
       username: req.params.username, isPublic: true, isHidden: { $ne: true }, deletedAt: null,
-    }).lean();
+    })
+      // `draft` is the single largest field on the document and is never part
+      // of a public response. Excluding it at the database saves reading and
+      // decoding it, not just sending it.
+      .select("-draft")
+      .lean();
     if (!portfolio) return error(res, "Portfolio not found", 404);
     Portfolio.findByIdAndUpdate(portfolio._id, { $inc: { views: 1 } }).catch(() => {});
-    success(res, { portfolio: withPublished(portfolio) });
+    success(res, { portfolio: publicPortfolioView(portfolio) });
   } catch (err) { next(err); }
 };
 

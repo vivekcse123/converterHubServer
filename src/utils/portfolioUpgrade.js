@@ -145,4 +145,55 @@ function withPublished(doc) {
   return { ...doc, published: upgradeLegacyPortfolio(doc) };
 }
 
-module.exports = { upgradeLegacyPortfolio, buildSectionsFromLegacy, withDraft, withPublished, resolveLegacyTheme, DEFAULT_THEME };
+/**
+ * The shape `GET /api/public/portfolio/:username` is allowed to return.
+ *
+ * The endpoint used to answer with the whole Mongo document, which was wrong in
+ * three separate ways:
+ *
+ *   - It shipped `draft`. That is unpublished work: a visitor could read what
+ *     the owner was still writing, including sections they had switched off,
+ *     by opening devtools on a live page. ~12 KB, and nobody's business.
+ *   - It shipped the legacy flat fields *and* `sections`, which `withPublished`
+ *     has by then already folded into the `published` blob. ~10 KB of the exact
+ *     same content, twice.
+ *   - It shipped `email` and `phone` from the document root regardless of the
+ *     contact section's `showEmail` / `showPhone` toggles, so an owner who had
+ *     deliberately hidden a phone number still published it as JSON.
+ *
+ * Together that was 37 KB where 6 KB was needed, on the one request that blocks
+ * first paint of a published portfolio.
+ *
+ * Written as an allowlist, not a blocklist: a field added to the schema later
+ * is private until someone names it here, which is the safe direction to fail.
+ */
+function publicPortfolioView(doc) {
+  if (!doc) return doc;
+
+  // Must run first — it is what makes the flat legacy fields redundant. A
+  // pre-v3 document has an empty `published`, and this synthesises it from
+  // those flat fields; stripping them before this point would empty the page.
+  const full = withPublished(doc);
+  const published = { ...(full.published || {}) };
+
+  // Honour the owner's own visibility switches. `upgradeLegacyPortfolio` seeds
+  // these from whether the field had a value, so a legacy document keeps
+  // showing what it showed before.
+  const contact = (published.sections || []).find((s) => s && s.type === "contact");
+  const show = (contact && contact.config) || {};
+  if (show.showEmail === false) delete published.email;
+  if (show.showPhone === false) delete published.phone;
+
+  return {
+    _id:         full._id,
+    username:    full.username,
+    isPublic:    !!full.isPublic,
+    status:      full.status || "draft",
+    views:       full.views,
+    publishedAt: full.publishedAt,
+    updatedAt:   full.updatedAt,
+    published,
+  };
+}
+
+module.exports = { upgradeLegacyPortfolio, buildSectionsFromLegacy, withDraft, withPublished, publicPortfolioView, resolveLegacyTheme, DEFAULT_THEME };

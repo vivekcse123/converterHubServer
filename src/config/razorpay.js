@@ -28,6 +28,27 @@ const Razorpay = require("razorpay");
 
 const MODES = ["test", "live"];
 
+/**
+ * Marks an error as "payments are misconfigured on the server", as opposed to
+ * "this customer did something wrong".
+ *
+ * Every throw in this module is an operator fault: a missing key, a mode
+ * typo, credentials crossed between modes. None of it is the customer's doing
+ * and none of it is safe to show them — the messages name internal env vars.
+ * The error handler keys off this code to answer with a 503 and a sentence a
+ * customer can act on, while the real reason goes to the logs.
+ */
+const PAYMENT_CONFIG_ERROR = "PAYMENT_CONFIG";
+
+function configError(message) {
+  const err = new Error(message);
+  err.code = PAYMENT_CONFIG_ERROR;
+  // 503, not 500: the service is unavailable until an operator fixes it, and
+  // the request would succeed unchanged once they do.
+  err.statusCode = 503;
+  return err;
+}
+
 /** Key-id prefix Razorpay issues for each mode. */
 const KEY_PREFIX = { test: "rzp_test_", live: "rzp_live_" };
 
@@ -57,7 +78,7 @@ const VARS = {
 function getMode() {
   const raw = (process.env.RAZORPAY_MODE || "test").trim().toLowerCase();
   if (!MODES.includes(raw)) {
-    throw new Error(`RAZORPAY_MODE must be one of ${MODES.join(" | ")} — got "${raw}".`);
+    throw configError(`RAZORPAY_MODE must be one of ${MODES.join(" | ")} — got "${raw}".`);
   }
   return raw;
 }
@@ -82,7 +103,7 @@ function getCredentials() {
   const keySecret = process.env[names.keySecret];
 
   if (!keyId || !keySecret) {
-    throw new Error(
+    throw configError(
       `${names.keyId} and ${names.keySecret} must be set for RAZORPAY_MODE=${mode}.`,
     );
   }
@@ -90,7 +111,7 @@ function getCredentials() {
   const expected = KEY_PREFIX[mode];
   if (!keyId.startsWith(expected)) {
     const looksLike = Object.entries(KEY_PREFIX).find(([, p]) => keyId.startsWith(p));
-    throw new Error(
+    throw configError(
       `${names.keyId} does not look like a ${mode}-mode key: expected it to start with "${expected}"` +
       (looksLike ? `, but it starts with "${looksLike[1]}" (a ${looksLike[0]} key)` : "") +
       `. Refusing to run — credentials must not be mixed across modes.`,
@@ -149,6 +170,7 @@ function describeConfig() {
 
 module.exports = {
   MODES, KEY_PREFIX, VARS,
+  PAYMENT_CONFIG_ERROR, configError,
   getMode, isLive, redact,
   getCredentials, getRazorpay,
   getWebhookSecret, getPlanIds, getPublicKeyId,

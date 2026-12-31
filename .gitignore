@@ -27,3 +27,8 @@ scripts/.backups/
 # Runtime user uploads (profile photos, project images) written by the
 # portfolio image endpoint. User content, not source.
 portfolio-media/
+
+# Local .env snapshots/backups - contain live credentials, never commit
+.env.bak*
+.env.*.bak
+.env.backup*
