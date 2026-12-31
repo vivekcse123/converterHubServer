@@ -1,0 +1,12 @@
+"use strict";
+const express = require("express");
+const router  = express.Router();
+const { getDashboardStats } = require("../controllers/dashboard.controller");
+const { protect } = require("../middleware/auth.middleware");
+
+// Everything here is scoped to the authenticated caller's own documents.
+router.use(protect);
+
+router.get("/stats", getDashboardStats);
+
+module.exports = router;

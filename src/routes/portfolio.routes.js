@@ -27,6 +27,8 @@ router.post("/upload-image",            portfolio.uploadImage);
 router.get("/media",                    portfolio.listMedia);
 router.delete("/media/:filename",       portfolio.deleteMedia);
 router.get("/messages",                 portfolio.listMessages);
+router.patch("/messages/:id/read",       portfolio.markMessageRead);
+router.delete("/messages/:id",           portfolio.deleteMessage);
 router.get("/check-username/:username", portfolio.checkUsername);
 
 module.exports = router;

@@ -256,10 +256,34 @@ const getMe = async (req, res) => success(res, { user: req.user });
 // PATCH /api/auth/profile
 const updateProfile = async (req, res, next) => {
   try {
-    const { name, timezone } = req.body;
+    const { name, timezone, phone, avatar } = req.body;
     const update = {};
     if (name) update.name = name;
     if (timezone) update.timezone = timezone;
+
+    // phone and avatar are clearable, so they are checked for presence in the
+    // body rather than for truthiness — otherwise "" could never erase one.
+    if (phone !== undefined) {
+      update.phone = typeof phone === "string" ? phone.trim().slice(0, 32) : "";
+    }
+    if (avatar !== undefined) {
+      const raw = typeof avatar === "string" ? avatar.trim() : "";
+      // Only absolute http(s) URLs. A bare string would render as a broken
+      // image, and allowing javascript:/data: here would put caller-controlled
+      // content into an <img src> on every page that shows the avatar.
+      if (raw && !/^https:\/\/[^\s]+$/i.test(raw)) {
+        return error(res, "Avatar must be an https:// image URL.", 400);
+      }
+      update.avatar = raw;
+    }
+
+    // email is deliberately NOT accepted. Changing it without a verification
+    // round-trip would let anyone who gains a session move the account to an
+    // address they control, and password reset would follow the new address.
+
+    if (!Object.keys(update).length) {
+      return error(res, "Nothing to update.", 400);
+    }
     const user = await User.findByIdAndUpdate(req.user._id, update, {
       new: true,
       runValidators: true,

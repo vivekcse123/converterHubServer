@@ -34,6 +34,7 @@ const publicRoutes       = require("./routes/public.routes");
 const resumeRoutes       = require("./routes/resume.routes");
 const portfolioRoutes    = require("./routes/portfolio.routes");
 const couponRoutes       = require("./routes/coupon.routes");
+const dashboardRoutes = require("./routes/dashboard.routes");
 const portfolioController = require("./controllers/portfolio.controller");
 const { optionalAuth } = require("./middleware/auth.middleware");
 const logger = require("./utils/logger");
@@ -390,6 +391,7 @@ app.use("/api/share",         shareRoutes);
 app.use("/api/public",        publicRoutes);
 app.use("/api/resume",        resumeRoutes);
 app.use("/api/portfolio",     portfolioRoutes);
+app.use("/api/dashboard",     dashboardRoutes);
 app.use("/api/coupons",       couponRoutes);
 
 // ── Error Handlers ────────────────────────────────────────────────────────────
