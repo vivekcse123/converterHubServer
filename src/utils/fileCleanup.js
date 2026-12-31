@@ -56,6 +56,18 @@ const cleanDirectory = async (dir) => {
  * outlives the object behind it. Loaded lazily to keep this module usable
  * without object storage configured.
  */
+/**
+ * Releases abandoned coupon reservations. Lazily required so this file keeps
+ * no load-time dependency on the coupon stack, matching cleanRemoteOutputs.
+ */
+const sweepCouponHolds = async () => {
+  try {
+    await require("../services/coupon.service").sweepExpiredHolds();
+  } catch (err) {
+    logger.warn(`Coupon hold sweep skipped: ${err.message}`);
+  }
+};
+
 const cleanRemoteOutputs = async () => {
   try {
     const storage = require("../services/storage.service");
@@ -81,6 +93,7 @@ const scheduleFileCleanup = () => {
     cleanDirectory(UPLOAD_DIR);
     cleanDirectory(OUTPUT_DIR);
     void cleanRemoteOutputs();
+    void sweepCouponHolds();
   });
 };
 

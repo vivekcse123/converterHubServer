@@ -34,6 +34,12 @@ const ADMIN_PERMISSIONS = {
   "payments.view":               ["admin", "superadmin", "support"],
   "payments.manage":             ["admin", "superadmin"],
 
+  // Marketing. Viewing a campaign's performance is a reporting task, so it
+  // follows payments.view; creating or editing one changes what customers are
+  // charged, so it is held to the same roles as payments.manage.
+  "coupons.view":                ["admin", "superadmin", "support"],
+  "coupons.manage":              ["admin", "superadmin"],
+
   "analytics.view":              ["admin", "superadmin", "editor", "support", "moderator"],
 
   "activity.view":               ["admin", "superadmin"],

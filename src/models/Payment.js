@@ -16,6 +16,25 @@ const paymentSchema = new mongoose.Schema(
     razorpayOrderId:        String,
     razorpaySubscriptionId: String,
     invoiceNumber:          { type: String, unique: true, sparse: true },
+
+    /**
+     * Coupon applied to this payment, if any. Denormalised on purpose: an
+     * invoice must keep showing what the customer was actually charged and
+     * why, even if the coupon is later edited, deactivated or deleted. Storing
+     * only a reference would let a campaign edit rewrite historical invoices.
+     *
+     * `amount` above remains the amount actually charged, so every existing
+     * revenue query keeps working untouched. `originalPaise` is what the plan
+     * would have cost without the coupon.
+     */
+    coupon: {
+      code:          { type: String, default: null, uppercase: true, trim: true },
+      campaign:      { type: String, default: null },
+      discountType:  { type: String, default: null },
+      discountValue: { type: Number, default: null },
+      discountPaise: { type: Number, default: null },
+      originalPaise: { type: Number, default: null },
+    },
     billingCycle:           Number,   // which renewal number this is
 
     // Populated when an admin issues a refund via the admin panel.
@@ -40,6 +59,9 @@ paymentSchema.index({ razorpayPaymentId: 1 }, { unique: true, sparse: true });
 paymentSchema.index({ razorpayOrderId: 1 }, { sparse: true });
 paymentSchema.index({ status: 1, createdAt: -1 });   // admin revenue reports / failed-payment dashboards
 paymentSchema.index({ plan: 1, createdAt: -1 });      // plan-breakdown analytics
+// Coupon revenue reports filter on a code; sparse because most payments have
+// no coupon at all.
+paymentSchema.index({ "coupon.code": 1, createdAt: -1 }, { sparse: true });
 
 // Auto-generate invoice number before save
 paymentSchema.pre("save", function (next) {

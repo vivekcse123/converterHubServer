@@ -140,7 +140,30 @@ const portfolioContactLimiter = rateLimit(withStore("pfcontact:", {
   },
 }));
 
+/**
+ * Coupon validation. Each call is effectively one guess at a code, so without
+ * a limit this endpoint lets someone enumerate codes - including campaigns
+ * that have been created but not yet announced. Keyed per authenticated user
+ * rather than per IP, because the route sits behind `protect` and a shared
+ * office or mobile network would otherwise share one budget.
+ *
+ * 30 in 15 minutes is far more than a real customer needs (they typically try
+ * one code, perhaps mistyped once) and far less than a useful search rate.
+ */
+const couponValidateLimiter = rateLimit(withStore("coupon:", {
+  windowMs: 15 * 60 * 1000,
+  max: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => (req.user?._id ? `u:${req.user._id}` : `ip:${req.ip}`),
+  message: {
+    success: false,
+    message: "Too many coupon attempts. Please wait a few minutes and try again.",
+  },
+}));
+
 module.exports = {
+  couponValidateLimiter,
   globalRateLimiter,
   authRateLimiter,
   conversionRateLimiter,

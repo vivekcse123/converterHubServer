@@ -11,6 +11,7 @@ const {
   resolveIsPro, isSubscriptionExpired, hasActiveSubscription, resolveCapabilities,
 } = require("../utils/entitlement");
 const { PLANS: PLAN_CATALOG, periodEndFor } = require("../config/plans");
+const couponService = require("../services/coupon.service");
 
 // Authoritative server-side prices, in paise. The frontend mirrors these in
 // resume-builder/data/plan-features.ts and webhook.controller.js mirrors the
@@ -461,15 +462,61 @@ const createPortfolioOrder = async (req, res, next) => {
       return error(res, "You already have an active Portfolio Only plan.", 400);
     }
 
+    // ── Coupon ────────────────────────────────────────────────────────────
+    //
+    // The browser sends a CODE and nothing else. Every figure below - the
+    // discount, the payable amount, the amount handed to Razorpay - is
+    // computed here from the plan catalogue, so there is no client-supplied
+    // number anywhere in the charge path.
+    //
+    // An invalid code fails the purchase rather than quietly falling back to
+    // full price: someone who typed NEWYEAR30 and was charged the full
+    // explanation has been overcharged from their point of view.
+    let couponQuote = null;
+    let couponDoc = null;
+    if (req.body?.couponCode) {
+      const result = await couponService.validateCoupon({
+        code: req.body.couponCode,
+        plan: PORTFOLIO_PLAN,
+        user: req.user,
+      });
+      if (!result.ok) return error(res, result.message, 400);
+      couponDoc = result.coupon;
+      couponQuote = result.quote;
+    }
+
+    const chargePaise = couponQuote ? couponQuote.finalPaise : PLANS[PORTFOLIO_PLAN].paise;
+
     const order = await getRazorpay().orders.create({
-      amount:   PLANS[PORTFOLIO_PLAN].paise,
+      amount:   chargePaise,
       currency: "INR",
       receipt:  `pf_${req.user._id}_${Date.now()}`,
       // These notes are the ONLY trustworthy record of what was bought: the
       // HMAC covers `order_id|payment_id` and says nothing about plan, amount
       // or buyer, so verification re-fetches the order and reads them back.
-      notes: { plan: PORTFOLIO_PLAN, userId: req.user._id.toString() },
+      //
+      // The coupon code is recorded here as an audit trail only. Verification
+      // does NOT price from it - it reads the hold row written below, which is
+      // this server's own record of what it decided to charge.
+      notes: {
+        plan: PORTFOLIO_PLAN,
+        userId: req.user._id.toString(),
+        ...(couponDoc ? { couponCode: couponDoc.code } : {}),
+      },
     });
+
+    // Reserve the coupon against this order. A hold occupies a slot under the
+    // redemption cap but is NOT a redemption: it is excluded from
+    // redeemedCount and from every report until the payment is verified,
+    // which is what keeps "never mark redeemed before payment" true while
+    // still making the cap safe under concurrent checkouts.
+    if (couponDoc) {
+      const held = await couponService.holdCoupon({
+        coupon: couponDoc, user: req.user, plan: PORTFOLIO_PLAN,
+        quote: couponQuote, razorpayOrderId: order.id,
+      });
+      if (!held.ok) return error(res, held.message, 409);
+    }
 
     // Audit row for an order that has not been paid yet. Without it an
     // abandoned or failed checkout leaves no trace at all, so the admin panel
@@ -477,11 +524,23 @@ const createPortfolioOrder = async (req, res, next) => {
     // Never counted as revenue — getRevenue filters on status "captured".
     await Payment.create({
       userId:          req.user._id,
-      amount:          PLANS[PORTFOLIO_PLAN].paise,
+      // The amount actually being charged, so revenue queries never have to
+      // know a coupon was involved.
+      amount:          chargePaise,
       plan:            PORTFOLIO_PLAN,
       status:          "created",
       razorpayOrderId: order.id,
       billingCycle:    1,
+      ...(couponDoc ? {
+        coupon: {
+          code:          couponDoc.code,
+          campaign:      couponDoc.campaign || null,
+          discountType:  couponDoc.discountType,
+          discountValue: couponDoc.discountValue,
+          discountPaise: couponQuote.discountPaise,
+          originalPaise: couponQuote.originalPaise,
+        },
+      } : {}),
     }).catch((e) => logger.warn(`Could not record created-order row: ${e.message}`));
 
     logger.info(`Portfolio order created: ${order.id} for user ${req.user._id}`);
@@ -492,6 +551,14 @@ const createPortfolioOrder = async (req, res, next) => {
       currency: order.currency,
       keyId:    getPublicKeyId(),
       plan:     PORTFOLIO_PLAN,
+      // Echoed back so the checkout summary shows the same figures the server
+      // charged, rather than recomputing them in the browser.
+      coupon: couponDoc ? {
+        code:          couponDoc.code,
+        discountPaise: couponQuote.discountPaise,
+        originalPaise: couponQuote.originalPaise,
+        finalPaise:    couponQuote.finalPaise,
+      } : null,
     });
   } catch (err) {
     next(err);
@@ -539,8 +606,22 @@ const verifyPortfolioPayment = async (req, res, next) => {
       logger.warn(`Portfolio verify rejected: order ${razorpay_order_id} belongs to ${order.notes.userId}, caller ${req.user._id}`);
       return error(res, "This payment does not belong to your account.", 403);
     }
-    if (Number(order.amount) !== PLANS[PORTFOLIO_PLAN].paise) {
-      logger.warn(`Portfolio verify rejected: order ${razorpay_order_id} amount ${order.amount} != ${PLANS[PORTFOLIO_PLAN].paise}`);
+    // The amount check has to account for a coupon, or every discounted
+    // payment is rejected as tampered. It does NOT read the discount from the
+    // order, the request or the coupon code in notes - all three are outside
+    // this server's control at verification time. It reads the hold row
+    // written when the order was created, which is this server's own record
+    // of the figure it decided to charge. A customer who edits the code in
+    // notes, or replays another order, still fails here.
+    //
+    // No hold means no coupon was used, so the full plan price applies and the
+    // original check stands unchanged - which is what keeps every pre-coupon
+    // order verifying exactly as before.
+    const expectedPaise =
+      (await couponService.expectedPaiseForOrder(razorpay_order_id)) ?? PLANS[PORTFOLIO_PLAN].paise;
+
+    if (Number(order.amount) !== expectedPaise) {
+      logger.warn(`Portfolio verify rejected: order ${razorpay_order_id} amount ${order.amount} != ${expectedPaise}`);
       return error(res, "Payment amount does not match the Portfolio Only price.", 400);
     }
     if (order.currency && order.currency !== "INR") {
@@ -617,6 +698,40 @@ const verifyPortfolioPayment = async (req, res, next) => {
       // the payment is already recorded — which is the desired end state.
       if (e.code !== 11000) throw e;
       logger.info(`Portfolio payment ${razorpay_payment_id} already recorded by a concurrent request`);
+    }
+
+    // Confirm the coupon only now - after the signature checked out, the
+    // order was re-fetched and confirmed paid, and the plan was applied. This
+    // is the single place a redemption is ever counted, which is what makes
+    // "do not mark a coupon redeemed before successful payment" true rather
+    // than merely intended.
+    //
+    // Idempotent: redeemHold matches on status "held", so a replayed
+    // verification promotes nothing and the counters move exactly once. A
+    // failure here must not fail a payment that has already succeeded and
+    // been applied, so it is logged rather than thrown - the customer has
+    // their plan, and an uncounted redemption is an accounting discrepancy,
+    // not a broken purchase.
+    try {
+      const { redeemed, hold } = await couponService.redeemHold({
+        razorpayOrderId:   razorpay_order_id,
+        razorpayPaymentId: razorpay_payment_id,
+      });
+      if (redeemed && hold) {
+        // Mirror the coupon onto the captured payment row, so the invoice and
+        // purchase history show the discount even though the row may have
+        // been created by the fallback insert above.
+        await Payment.updateOne(
+          { razorpayPaymentId: razorpay_payment_id },
+          { $set: {
+            "coupon.code":          hold.code,
+            "coupon.discountPaise": hold.discountPaise,
+            "coupon.originalPaise": hold.originalPaise,
+          } },
+        ).catch(() => {});
+      }
+    } catch (e) {
+      logger.error(`Coupon redemption failed for paid order ${razorpay_order_id}: ${e.message}`);
     }
 
     logger.info(

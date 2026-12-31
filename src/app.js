@@ -33,6 +33,7 @@ const shareRoutes        = require("./routes/share.routes");
 const publicRoutes       = require("./routes/public.routes");
 const resumeRoutes       = require("./routes/resume.routes");
 const portfolioRoutes    = require("./routes/portfolio.routes");
+const couponRoutes       = require("./routes/coupon.routes");
 const portfolioController = require("./controllers/portfolio.controller");
 const { optionalAuth } = require("./middleware/auth.middleware");
 const logger = require("./utils/logger");
@@ -119,7 +120,13 @@ app.use((req, res, next) => {
 //   SLOW     > 500 ms  (target: login/auth APIs should be < 500 ms)
 //   VERY_SLOW > 1000 ms (resume generation, conversions expected here)
 //   CRITICAL > 3000 ms (investigate immediately)
-const SKIP_PERF_LOG = new Set(["/health", "/ping"]);
+// Liveness/readiness probes. Mounted at both the bare and the /api-prefixed
+// path: the bare paths are what Render and the self-ping use, while external
+// uptime monitors and the frontend both reach the backend through its /api
+// base URL, where /health would otherwise 404. Excluded from the perf log and
+// the access log below, or a 5-minute keep-alive would dominate both.
+const PROBE_PATHS = new Set(["/health", "/ping", "/api/health", "/api/ping"]);
+const SKIP_PERF_LOG = PROBE_PATHS;
 app.use((req, res, next) => {
   const start = Date.now();
   const _end = res.end.bind(res);
@@ -217,9 +224,22 @@ morgan.token("referrer", (req) =>
 app.use(
   morgan("combined", {
     stream: { write: (msg) => logger.http(msg.trim()) },
-    skip: (req) => req.url === "/health" || req.url === "/ping",
+    skip: (req) => PROBE_PATHS.has(req.url.split("?")[0]),
   }),
 );
+
+// ── Probe aliases ─────────────────────────────────────────────────────────────
+// Registered *before* the rate limiter on purpose. An uptime monitor polling
+// every few minutes would otherwise spend the shared /api budget that real
+// customers draw from, and a burst of probes could rate-limit the very check
+// meant to prove the service is healthy.
+//
+// The handlers are referenced through a wrapper rather than passed directly:
+// they are declared further down this file, so naming them here would read a
+// const before its initialiser has run. The wrapper defers that read to
+// request time, by which point both are defined.
+app.get("/api/health", (req, res, next) => healthHandler(req, res, next));
+app.get("/api/ping",   (req, res, next) => pingHandler(req, res, next));
 
 // ── Rate Limiting ─────────────────────────────────────────────────────────────
 app.use("/api/", globalRateLimiter);
@@ -283,7 +303,7 @@ app.head("/portfolio-media/:userId/:filename", optionalAuth, portfolioController
 
 // ── Health ────────────────────────────────────────────────────────────────────
 // Public: returns only a simple OK status. Internal details gated by header.
-app.get("/health", async (req, res) => {
+const healthHandler = async (req, res) => {
   const internalKey = process.env.HEALTH_SECRET;
   const isInternal  = internalKey && req.headers["x-health-secret"] === internalKey;
 
@@ -342,10 +362,16 @@ app.get("/health", async (req, res) => {
   }
 
   res.json(payload);
-});
+};
 
 // ── Keep-alive ping ───────────────────────────────────────────────────────────
-app.get("/ping", (_req, res) => res.json({ pong: true, ts: Date.now() }));
+// Deliberately the cheapest possible response: no database call, no disk read,
+// no await. A cold Render instance has to answer this while it is still
+// warming, so anything it depends on would make the wake-up slower, not faster.
+const pingHandler = (_req, res) => res.json({ pong: true, ts: Date.now() });
+
+app.get("/health", healthHandler);
+app.get("/ping", pingHandler);
 
 // ── API Routes ────────────────────────────────────────────────────────────────
 app.use("/api/guest",         guestRoutes);
@@ -364,6 +390,7 @@ app.use("/api/share",         shareRoutes);
 app.use("/api/public",        publicRoutes);
 app.use("/api/resume",        resumeRoutes);
 app.use("/api/portfolio",     portfolioRoutes);
+app.use("/api/coupons",       couponRoutes);
 
 // ── Error Handlers ────────────────────────────────────────────────────────────
 app.use(notFoundHandler);
