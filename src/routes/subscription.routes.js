@@ -49,7 +49,7 @@ router.post(
   verifyLifetimePayment
 );
 
-// ─── Portfolio Only (₹299 / 12 months) ────────────────────────────────────
+// ─── Portfolio Only (₹149 / 12 months) ────────────────────────────────────
 // Both behind `protect` via router.use above, so an anonymous caller cannot
 // mint an order. No `plan` field is accepted on either route: the plan is
 // fixed server-side and re-read from the Razorpay order at verification, so

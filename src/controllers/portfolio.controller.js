@@ -352,7 +352,7 @@ const saveDraft = async (req, res, next) => {
     // saving normally; locking them out of their own content would risk losing
     // work over a billing state, which is a disproportionate response.
     //
-    // Asks for the CAPABILITY, not for Pro. The Portfolio Only plan (₹299/yr)
+    // Asks for the CAPABILITY, not for Pro. The Portfolio Only plan (₹149/yr)
     // buys exactly this and nothing else, so a `resolveIsPro` check here would
     // refuse the one thing those customers actually paid for.
     if (
@@ -527,6 +527,42 @@ const listMessages = async (req, res, next) => {
   } catch (err) { next(err); }
 };
 
+// PATCH /api/portfolio/messages/:id/read   { read?: boolean }
+//
+// `readAt` has been on the schema since the model was written but nothing ever
+// set it, because there was no UI to read a message in. Scoped to the caller's
+// own userId, so an id belonging to someone else matches nothing and 404s
+// rather than exposing or mutating another owner's enquiry.
+const markMessageRead = async (req, res, next) => {
+  try {
+    const read = req.body?.read !== false; // default: mark as read
+    const msg = await PortfolioMessage.findOneAndUpdate(
+      { _id: req.params.id, userId: req.user._id, deletedAt: null },
+      { readAt: read ? new Date() : null },
+      { new: true },
+    ).select("-ip -userAgent").lean();
+    if (!msg) return error(res, "Message not found", 404);
+    success(res, { message: msg });
+  } catch (err) { next(err); }
+};
+
+// DELETE /api/portfolio/messages/:id
+//
+// Soft delete: `deletedAt` is already the filter every read path uses. A hard
+// delete would destroy the only stored copy of an enquiry whose email delivery
+// may have silently failed (email.service.js is best-effort by design).
+const deleteMessage = async (req, res, next) => {
+  try {
+    const msg = await PortfolioMessage.findOneAndUpdate(
+      { _id: req.params.id, userId: req.user._id, deletedAt: null },
+      { deletedAt: new Date() },
+      { new: true },
+    ).select("_id").lean();
+    if (!msg) return error(res, "Message not found", 404);
+    success(res, { id: String(msg._id) });
+  } catch (err) { next(err); }
+};
+
 // GET /api/public/portfolio/:username  (public, no auth — reads `published` only)
 //
 // `publicPortfolioView` is what makes the "published only" in that line true.
@@ -633,6 +669,8 @@ module.exports = {
   deleteMedia,
   checkUsername,
   listMessages,
+  markMessageRead,
+  deleteMessage,
   getPublicPortfolio,
   submitContactMessage,
   serveMedia,

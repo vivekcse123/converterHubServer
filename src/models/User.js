@@ -48,7 +48,7 @@ const userSchema = new mongoose.Schema(
     subscription: {
       plan: {
         type: String,
-        // "portfolio_yearly" added 2026-12-30 (Portfolio Only, ₹299/yr). Purely
+        // "portfolio_yearly" added 2026-12-30 (Portfolio Only, ₹149/yr). Purely
         // additive: every value that was valid before is still valid, so no
         // existing user document needs migrating. The key is snake_cased to
         // stay distinguishable from the Complete plans in analytics group-bys.
@@ -118,6 +118,10 @@ const userSchema = new mongoose.Schema(
       { ip: String, userAgent: String, at: { type: Date, default: Date.now } },
     ],
     avatar: String,
+    // Optional contact number shown only to the account owner in Settings.
+    // Free-form on purpose: this is an international audience and a strict
+    // pattern would reject valid numbers. Length-capped, never used for auth.
+    phone: { type: String, trim: true, maxlength: 32 },
     timezone: { type: String, default: "UTC" },
 
     // Admin notes

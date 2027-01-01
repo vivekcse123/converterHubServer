@@ -44,7 +44,7 @@ const check = (name, pass, detail = "") => {
   });
   console.log(`\n── order created: ${order.id} ──`);
   check("1 Razorpay accepted the payload", !!order.id, order.id);
-  check("2 amount is ₹299 in paise", order.amount === 29900, String(order.amount));
+  check("2 amount is ₹149 in paise", order.amount === 14900, String(order.amount));
   check("3 amount matches the catalogue, not a literal",
     order.amount === PLANS[PORTFOLIO_PLAN].paise);
   check("4 currency is INR", order.currency === "INR", order.currency);
@@ -55,7 +55,7 @@ const check = (name, pass, detail = "") => {
   console.log("── order re-fetched (what verify() actually reads) ──");
   check("6 notes.plan survives", fetched.notes?.plan === PORTFOLIO_PLAN, fetched.notes?.plan);
   check("7 notes.userId survives", fetched.notes?.userId === fakeUserId, fetched.notes?.userId);
-  check("8 re-fetched amount still ₹299", fetched.amount === 29900, String(fetched.amount));
+  check("8 re-fetched amount still ₹149", fetched.amount === 14900, String(fetched.amount));
   check("9 unpaid order is NOT reported as paid", fetched.status !== "paid", fetched.status);
 
   // ── 3. Verification refuses a forged signature on a real order ────────
